@@ -1,8 +1,8 @@
 # agent-db
 
-agent-db gives AI agents databases a database of their own (PostgreSQL or SQLite). There are two types of databases:
+agent-db is database infrastructure for AI agents. It gives each agent real PostgreSQL or SQLite databases that the agent owns and manages, and the agent can use them for anything a database is good for: application data it is building, task queues, results of an analysis, data it collects, state shared with other agents, or what it learns along the way. There are two kinds of database:
 
-- **The user database** is reachable from every project. It works like user memory: an agent keeps there what is worth having anywhere, such as preferences and lessons learned.
+- **The user database** is reachable from every project, so it suits data that isn't tied to one piece of work.
 - **A project database** belongs to one project folder. Every agent that works on the project shares it, and several projects can share one.
 
 Agents open either kind with one command, `agent-db sql`. It starts the database's own client, `psql` or `sqlite3`, and passes every argument through to it, so agents use the SQL and client commands they already know. agent-db works with any agent that can run a shell command, it writes nothing into project folders or agent settings, and the agent decides what to store and how to organize it.
@@ -205,18 +205,18 @@ agent-db: restored notes from ~/.config/agent-db/snapshots/notes-20261212-113327
 
 ## How it works
 
-agent-db tests a simple idea: agents already know SQL, so instead of designing a memory system for them, give each one a real database it owns and see what it builds.
+Agents already know SQL and the standard database clients well, so agent-db doesn't wrap the database in a special-purpose API. It gives each agent a real database that it owns, and it takes care of the infrastructure around it: provisioning, connections, credentials, isolation, sharing and snapshots. What goes in the database is up to the agent and the task.
 
-The early evidence is mixed. Told about its databases, an agent uses them: in testing, one Sonnet session stored a fact in its user database and another built a task table in a SQLite project database. Left to choose, though, an agent may not reach for the database at all. Asked to "keep track of" a reading list, Claude Code wrote it to its built-in memory file instead.
+In testing, agents used their databases without help once they knew about them: one Sonnet session stored a fact in its user database, and another built a task table in a SQLite project database. An agent that isn't told about its databases may not reach for them, though. Asked to "keep track of" a reading list, Claude Code wrote it to its built-in memory file instead, which is why the skill matters.
 
 ### Agents own their databases
 
 An agent doesn't get a guest account with a list of permitted tables. It can create schemas, add triggers, install extensions, or drop everything and start over. Whatever it builds belongs to the database rather than to one agent, so the next agent on the project inherits it. Its reach still stops at its own databases, because the login is not a superuser.
 
-### Two scopes, like human memory
+### Two scopes
 
-- **The user database** holds what is worth knowing everywhere, such as how you like commit messages written.
-- **A project database** holds what only matters to one project, such as which task is half done.
+- **The user database** holds data that is useful from anywhere, such as a catalog of datasets or the person's preferences.
+- **A project database** holds the data of one project, such as its schema prototypes, test fixtures or task queue.
 
 `agent-db sql` finds the right database from the folder it runs in, so the agent never handles a connection string. Setting `AGENT_DB=<name>` overrides the lookup.
 

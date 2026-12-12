@@ -1,6 +1,6 @@
 ---
 name: agent-db
-description: You have databases of your own, in PostgreSQL or SQLite, opened with `agent-db sql` - a user database that follows you across every project, and a database for the project you are working in, shared with the other agents working there. Use them whenever keeping, organizing, sharing or querying information would help, such as notes, learnings, state, findings, plans, task lists or data you collect.
+description: You have databases of your own, in PostgreSQL or SQLite, opened with `agent-db sql` - a user database reachable from every project, and a database for the project you are working in, shared with the other agents working there. Use them whenever a database would help - to store, query, analyze or share data, prototype schemas, run task queues, keep state, or remember things across sessions.
 ---
 
 # Your databases
@@ -8,7 +8,7 @@ description: You have databases of your own, in PostgreSQL or SQLite, opened wit
 You have databases that belong to you. They hold only what you and other agents have put there, and how you organize them is up to you. You can create, change and drop tables, views, indexes and triggers in them.
 
 - **The project database** belongs to the project you are working in. Every agent working on the project uses it, and other projects may share it. Keep the project's own state, findings, plans and task lists there.
-- **Your user database** is reachable from every project, like user memory. Keep what is worth having anywhere: what you learn about the person you work with, their preferences, and lessons that are not tied to one project.
+- **Your user database** is reachable from every project. Use it for data that is not tied to one project, such as reference data you reuse, or what you learn about the person you work with.
 
 ## Opening a database
 

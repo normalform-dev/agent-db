@@ -2,7 +2,7 @@
 // agent-db: give AI agents databases of their own, in PostgreSQL or SQLite, for any agent that can run a shell command.
 //
 // There are two kinds of database:
-//   - the user database, which every project can reach, like user memory;
+//   - the user database, which every project can reach;
 //   - a database per project, which every agent working on the project shares, and which several projects can share.
 // Each database picks its engine. A PostgreSQL database lives on one small server per user, in Docker or Podman (or a
 // server you already have); a SQLite database is a file in the data folder. `agent-db sql` opens the right client for
