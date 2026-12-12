@@ -5,7 +5,6 @@ services:
   postgres:
     # Alpine keeps the image small. For pgvector, set AGENT_PG_IMAGE=docker.io/pgvector/pgvector:pg18 in .env.
     image: ${AGENT_PG_IMAGE:-docker.io/library/postgres:18-alpine}
-    container_name: agent-pg
     environment:
       POSTGRES_PASSWORD: ${AGENT_PG_ADMIN_PASSWORD:?run ./agent-pg up, which writes .env}
       POSTGRES_INITDB_ARGS: "--data-checksums"

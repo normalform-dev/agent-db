@@ -38,6 +38,20 @@ compose() {
 
 remote() { [[ -n "${AGENT_PG_ADMIN_URL:-}" ]]; }
 
+# The SCRAM-SHA-256 verifier of a password, which PostgreSQL stores as it is. Sending the verifier instead of the password
+# keeps the password out of the server's log and out of pg_stat_statements, which every agent can read.
+scram() {
+  python3 - "$1" <<'PY'
+import base64, hashlib, hmac, os, sys
+salt, n = os.urandom(16), 4096
+salted = hashlib.pbkdf2_hmac("sha256", sys.argv[1].encode(), salt, n)
+client = hmac.new(salted, b"Client Key", "sha256").digest()
+server = hmac.new(salted, b"Server Key", "sha256").digest()
+b64 = lambda b: base64.b64encode(b).decode()
+print(f"SCRAM-SHA-256${n}:{b64(salt)}${b64(hashlib.sha256(client).digest())}:{b64(server)}")
+PY
+}
+
 # The administrator's URL, to the database named in $1 (default: the server's own postgres database, or the one in AGENT_PG_ADMIN_URL).
 admin_url() {
   local db="${1:-}"
@@ -53,8 +67,8 @@ admin_url() {
 write_service() {
   local name="$1" user="$2" password="$3" host port sslmode=""
   if remote; then
-    read -r host port < <(python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(p.hostname, p.port or 5432)' "$AGENT_PG_ADMIN_URL")
-    sslmode="sslmode=require"
+    # sslmode comes from the URL, and is require when the URL names none.
+    read -r host port sslmode < <(python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(p.hostname, p.port or 5432, "sslmode=" + u.parse_qs(p.query).get("sslmode", ["require"])[0])' "$AGENT_PG_ADMIN_URL")
   else
     host=127.0.0.1 port="$AGENT_PG_PORT"
   fi
@@ -105,6 +119,10 @@ cmd_up() {
       remote || echo "AGENT_PG_ADMIN_PASSWORD=$(openssl rand -hex 16)"
       echo "AGENT_PG_PASSWORD=$(openssl rand -hex 16)"
       echo "AGENT_PG_PORT=${AGENT_PG_PORT:-54340}"
+      # The image is fixed for the life of the data: Alpine and Debian images sort text differently, which breaks indexes.
+      if [[ -n "${AGENT_PG_IMAGE:-}" ]]; then echo "AGENT_PG_IMAGE=$AGENT_PG_IMAGE"; fi
+      if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then echo "COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME"; fi
+      if [[ -n "${AGENT_PG_ADMIN_URL:-}" ]]; then echo "AGENT_PG_ADMIN_URL=$AGENT_PG_ADMIN_URL"; fi
     } > .env
     chmod 600 .env
     say "wrote .env with new passwords"
@@ -116,7 +134,7 @@ cmd_up() {
     say "starting the container"
     compose up -d --wait >/dev/null
   fi
-  psql -X -q "$(admin_url)" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$AGENT_PG_PASSWORD" -f sql/bootstrap.sql >/dev/null
+  psql -X -q "$(admin_url)" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$(scram "$AGENT_PG_PASSWORD")" -f sql/bootstrap.sql >/dev/null
   write_service "$AGENT_PG_DB" "$AGENT_PG_ROLE" "$AGENT_PG_PASSWORD"
   write_claude_settings
   say "ready. psql in this folder connects as ${AGENT_PG_ROLE} to database ${AGENT_PG_DB}:"
@@ -159,7 +177,7 @@ cmd_add_agent() {
   need_psql
   local password
   password="$(openssl rand -hex 16)"
-  psql -X -q "$(admin_url)" -v name="$name" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$password" -f sql/add-agent.sql >/dev/null
+  psql -X -q "$(admin_url)" -v name="$name" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$(scram "$password")" -f sql/add-agent.sql >/dev/null
   write_service "$name" "$name" "$password"
   say "added ${name}. In that agent's environment, set:"
   echo "  PGSERVICEFILE=$ROOT/.pg_service.conf PGPASSFILE=$ROOT/.pgpass PGSERVICE=$name PGAPPNAME=$name"
@@ -181,7 +199,10 @@ cmd_restore() {
   need_psql
   read -r -p "Replace everything in database ${AGENT_PG_DB} with ${file}? Type yes: " answer
   [[ "$answer" == yes ]] || die "nothing restored"
-  pg_restore --clean --if-exists -d "$(admin_url "$AGENT_PG_DB")" "$file"
+  # Drop the database and create it again from the snapshot, so that objects made after the snapshot go too.
+  # The snapshot carries the database's owner, grants and extensions.
+  echo 'DROP DATABASE IF EXISTS :"db" WITH (FORCE)' | psql -X -q -v ON_ERROR_STOP=1 "$(admin_url)" -v db="$AGENT_PG_DB" >/dev/null
+  pg_restore --create --exit-on-error -d "$(admin_url)" "$file"
   say "restored ${file}"
 }
 
