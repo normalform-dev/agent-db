@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// agent-pg: give an AI agent a PostgreSQL database of its own.
+// agent-pg: give AI agents PostgreSQL databases of their own, for any agent that can run psql.
 //
-// It runs one small PostgreSQL server per user, in Docker or Podman (or uses a server you already have), holds one
-// database per project, and connects a project folder to its database so that a bare psql there, such as the one
-// Claude Code runs, reaches it with no flags and no password in the folder. It needs Node 18 or later and psql, and has
-// no npm dependencies. Run `agent-pg help` for the commands.
+// One small PostgreSQL server per user, in Docker or Podman (or a server you already have), holds:
+//   - a user database, reachable from anywhere with `psql service=user`, like user memory;
+//   - a database per project, reached with `agent-pg psql` inside the project, which every agent working on the
+//     project shares, and which several projects can share.
+// Each person has one login on the server. Connection details go in a marked block of ~/.pg_service.conf and ~/.pgpass,
+// so psql and every other libpq client find them, and nothing is written into project folders or agent settings.
+// Needs Node 18 or later and psql, and has no npm dependencies. Run `agent-pg help` for the commands.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -12,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const DEFAULT_PORT = '54340';
 const DEFAULT_IMAGE = 'docker.io/library/postgres:18-alpine';
 const PROJECT = 'agent-pg';
@@ -20,11 +23,14 @@ const PROJECT = 'agent-pg';
 const HOME_DIR = process.env.AGENT_PG_HOME ||
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-pg');
 const CONFIG = path.join(HOME_DIR, 'config');
-const SERVICES = path.join(HOME_DIR, 'pg_service.conf');
-const PASSFILE = path.join(HOME_DIR, 'pgpass');
 const LINKS = path.join(HOME_DIR, 'links');
 const COMPOSE_FILE = path.join(HOME_DIR, 'compose.yaml');
 const SNAPSHOTS = path.join(HOME_DIR, 'snapshots');
+// libpq's own files, so that psql finds the services from any folder and any program.
+const SERVICE_FILE = process.env.PGSERVICEFILE || path.join(os.homedir(), '.pg_service.conf');
+const PASS_FILE = process.env.PGPASSFILE || path.join(os.homedir(), '.pgpass');
+const BEGIN = '# >>> agent-pg: managed by agent-pg, edits are replaced >>>';
+const END = '# <<< agent-pg <<<';
 
 function die(message) { console.error(`agent-pg: ${message}`); process.exit(1); }
 function say(message) { console.error(`agent-pg: ${message}`); }
@@ -37,9 +43,10 @@ const INSTALL_HINTS = {
 
 // Runs a program. By default its output goes to the terminal and a failure ends agent-pg with the program's status.
 // capture: 'out' returns stdout and shows stderr; 'all' returns both and shows nothing. check: false returns on failure.
-function run(cmd, args, { input, capture, env = {}, check = true } = {}) {
+function run(cmd, args, { input, capture, env = {}, check = true, cwd } = {}) {
   const r = spawnSync(cmd, args, {
     input,
+    cwd,
     encoding: 'utf8',
     env: { ...process.env, ...env },
     stdio: [input === undefined ? 'inherit' : 'pipe', capture ? 'pipe' : 'inherit', capture === 'all' ? 'pipe' : 'inherit'],
@@ -71,9 +78,8 @@ function loadConfig() {
   for (const [k, v] of Object.entries(process.env)) if (k.startsWith('AGENT_PG_') && v) cfg[k] = v;
   cfg.AGENT_PG_PORT ||= DEFAULT_PORT;
   cfg.AGENT_PG_IMAGE ||= DEFAULT_IMAGE;
+  cfg.AGENT_PG_LOGIN ||= toName(os.userInfo().username);
 }
-
-function ensureHome() { fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 }); }
 
 // Writes a file that only the user can read, as libpq requires of a password file.
 function writePrivate(file, text) {
@@ -82,7 +88,7 @@ function writePrivate(file, text) {
 }
 
 function setConfig(values) {
-  ensureHome();
+  fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 });
   writePrivate(CONFIG, Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(''));
 }
 
@@ -98,6 +104,13 @@ function adminUrl(db) {
   }
   if (!cfg.AGENT_PG_ADMIN_PASSWORD) die('no server yet: run agent-pg up');
   return `postgresql://postgres:${cfg.AGENT_PG_ADMIN_PASSWORD}@127.0.0.1:${cfg.AGENT_PG_PORT}/${db || 'postgres'}`;
+}
+
+// The address agents connect to.
+function serverAddress() {
+  if (!remote()) return { host: '127.0.0.1', port: cfg.AGENT_PG_PORT };
+  const u = new URL(cfg.AGENT_PG_ADMIN_URL);
+  return { host: u.hostname, port: u.port || '5432', sslmode: u.searchParams.get('sslmode') || 'require' };
 }
 
 const varArgs = (vars) => Object.entries(vars).flatMap(([k, v]) => ['-v', `${k}=${v}`]);
@@ -122,12 +135,14 @@ function ident(name, what) {
   if (!/^[a-z_][a-z0-9_]{0,50}$/.test(name)) die(`${what} must be lower-case letters, digits and _, starting with a letter: ${name}`);
 }
 
-// A folder name as a database or login name: lower case, other characters as _.
-function nameOfDir(dir) {
-  let n = path.basename(dir).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+// A folder or user name as a database or login name: lower case, other characters as _.
+function toName(text) {
+  let n = text.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
   if (!/^[a-z_]/.test(n)) n = `a_${n}`;
   return n.slice(0, 50);
 }
+
+const userDb = () => `user_${cfg.AGENT_PG_LOGIN}`;
 
 // The SCRAM-SHA-256 verifier of a password. PostgreSQL stores a verifier as it is, so the password itself never reaches
 // the server, its log or pg_stat_statements.
@@ -141,59 +156,87 @@ function scram(password) {
   return `SCRAM-SHA-256$${iterations}:${b64(salt)}$${b64(stored)}:${b64(hmac(salted, 'Server Key'))}`;
 }
 
-const newPassword = () => crypto.randomBytes(16).toString('hex');
-
 // ---------------------------------------------------------------------------------------------------------------------
-// Connection files: one service per login in SERVICES, its password in PASSFILE. Both stay in HOME_DIR, never in a
-// project folder.
+// Files outside HOME_DIR that agent-pg changes: libpq's service and password files. agent-pg keeps its lines in a
+// marked block, leaves the rest of each file as it is, and saves a copy of a file the first time it changes it.
 
-const readLines = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
-
-function readLinks() { return readLines(LINKS).map((l) => { const [dir, login, db] = l.split('\t'); return { dir, login, db }; }); }
-
-function removeService(login) {
-  if (fs.existsSync(SERVICES)) {
-    const kept = fs.readFileSync(SERVICES, 'utf8').split(/(?=^\[)/m).filter((s) => !s.startsWith(`[${login}]\n`));
-    fs.writeFileSync(SERVICES, kept.join(''));
-  }
-  if (fs.existsSync(PASSFILE)) {
-    writePrivate(PASSFILE, readLines(PASSFILE).filter((l) => l.split(':')[3] !== login).map((l) => `${l}\n`).join(''));
-  }
-  if (fs.existsSync(LINKS)) {
-    fs.writeFileSync(LINKS, readLinks().filter((l) => l.login !== login).map((l) => `${l.dir}\t${l.login}\t${l.db}\n`).join(''));
+function backup(file) {
+  const copy = `${file}.agent-pg-backup`;
+  if (fs.existsSync(file) && !fs.existsSync(copy)) {
+    fs.copyFileSync(file, copy);
+    say(`saved a copy of ${file} as ${copy}`);
   }
 }
 
-function writeService(login, db, password) {
-  let host = '127.0.0.1', port = cfg.AGENT_PG_PORT, sslmode;
-  if (remote()) {
-    const u = new URL(cfg.AGENT_PG_ADMIN_URL);
-    host = u.hostname;
-    port = u.port || '5432';
-    sslmode = u.searchParams.get('sslmode') || 'require';
-  }
-  removeService(login);
-  const lines = [`[${login}]`, `host=${host}`, `port=${port}`, `dbname=${db}`, `user=${login}`];
-  if (sslmode) lines.push(`sslmode=${sslmode}`);
-  fs.appendFileSync(SERVICES, `${lines.join('\n')}\n\n`);
-  writePrivate(PASSFILE, readLines(PASSFILE).map((l) => `${l}\n`).join('') + `${host}:${port}:${db}:${login}:${password}\n`);
+function splitBlock(file) {
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const b = text.indexOf(BEGIN), e = text.indexOf(END);
+  if (b < 0 || e < b) return { outside: text, block: '' };
+  return { outside: text.slice(0, b) + text.slice(e + END.length).replace(/^\n/, ''), block: text.slice(b + BEGIN.length, e) };
 }
 
-// The login that the current folder uses: PGSERVICE, or the one agent-pg init wrote for this folder.
-function loginHere() {
+function writeBlock(file, block, isPrivate) {
+  const { outside } = splitBlock(file);
+  let text = outside;
+  if (block.trim()) text = `${outside}${outside && !outside.endsWith('\n') ? '\n' : ''}${BEGIN}\n${block.trim()}\n${END}\n`;
+  backup(file);
+  if (isPrivate) writePrivate(file, text); else fs.writeFileSync(file, text);
+}
+
+// The services in agent-pg's block of the service file, as { name: { key: value } }.
+function readServices() {
+  const services = {};
+  let current;
+  for (const line of splitBlock(SERVICE_FILE).block.split('\n')) {
+    const m = line.match(/^\[(.+)\]$/);
+    if (m) services[current = m[1]] = {};
+    else if (current && line.includes('=')) services[current][line.slice(0, line.indexOf('='))] = line.slice(line.indexOf('=') + 1);
+  }
+  return services;
+}
+
+function writeServices(services) {
+  writeBlock(SERVICE_FILE, Object.entries(services)
+    .map(([name, v]) => `[${name}]\n${Object.entries(v).map(([k, x]) => `${k}=${x}`).join('\n')}\n`).join('\n'));
+}
+
+function checkServiceFree(name) {
+  const others = (splitBlock(SERVICE_FILE).outside.match(/^\[(.+)\]$/gm) || []).map((s) => s.slice(1, -1));
+  if (others.includes(name)) die(`${SERVICE_FILE} already has a service named ${name} that agent-pg did not write; choose another --db`);
+}
+
+function setService(name, db) {
+  const { host, port, sslmode } = serverAddress();
+  const services = readServices();
+  services[name] = { host, port, dbname: db, user: cfg.AGENT_PG_LOGIN, ...(sslmode ? { sslmode } : {}) };
+  writeServices(services);
+}
+
+// The login's password, from agent-pg's block of the password file.
+function storedPassword() {
+  const { host, port } = serverAddress();
+  const line = splitBlock(PASS_FILE).block.split('\n').find((l) => l.startsWith(`${host}:${port}:*:${cfg.AGENT_PG_LOGIN}:`));
+  return line?.split(':').slice(4).join(':');
+}
+
+function storePassword(password) {
+  const { host, port } = serverAddress();
+  const lines = splitBlock(PASS_FILE).block.split('\n').filter((l) => l && !l.startsWith(`${host}:${port}:*:${cfg.AGENT_PG_LOGIN}:`));
+  lines.push(`${host}:${port}:*:${cfg.AGENT_PG_LOGIN}:${password}`);
+  writeBlock(PASS_FILE, lines.join('\n'), true);
+}
+
+function readLinks() { return fs.existsSync(LINKS) ? fs.readFileSync(LINKS, 'utf8').split('\n').filter(Boolean).map((l) => { const [dir, db] = l.split('\t'); return { dir, db }; }) : []; }
+function writeLinks(links) { fs.writeFileSync(LINKS, links.map((l) => `${l.dir}\t${l.db}\n`).join('')); }
+
+// The service for the current folder: PGSERVICE, else the database of the project folder that holds it, else the user
+// database.
+function serviceHere() {
   if (process.env.PGSERVICE) return process.env.PGSERVICE;
-  const settings = path.join('.claude', 'settings.local.json');
-  const login = fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, 'utf8')).env?.PGSERVICE : undefined;
-  if (!login) die('this folder has no database: run agent-pg init, or set PGSERVICE');
-  return login;
-}
-
-function psqlAs(login, args, cwd) {
-  return run('psql', args, {
-    check: false,
-    env: { PGSERVICEFILE: SERVICES, PGPASSFILE: PASSFILE, PGSERVICE: login, PGAPPNAME: process.env.PGAPPNAME || login },
-    ...(cwd ? { cwd } : {}),
-  }).status;
+  const cwd = process.cwd();
+  const project = readLinks().filter((l) => cwd === l.dir || cwd.startsWith(l.dir + path.sep))
+    .sort((a, b) => b.dir.length - a.dir.length)[0];
+  return project ? project.db : 'user';
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -279,7 +322,7 @@ volumes:
 `;
 
 // An administrator that is not a superuser, as on most managed services, acts as the owner role where only the owner
-// may act. A superuser stays one, so that DROP DATABASE ... WITH (FORCE) can end other logins' sessions.
+// may act. A superuser stays one, so that DROP DATABASE ... WITH (FORCE) can end other sessions.
 const AS_OWNER = String.raw`SELECT format('SET ROLE %I', :'owner') WHERE NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec`;
 
 // Creates a database and the role that owns it, as the administrator. Safe to run again. Variables: db, owner.
@@ -305,16 +348,18 @@ DO $$ BEGIN
   EXCEPTION WHEN others THEN RAISE WARNING 'agent-pg: could not install vector: %', SQLERRM; END $$;
 `;
 
-// Creates or updates one agent's login to a database. Variables: login, owner, db, password (a SCRAM verifier).
-// In that database the login switches to the owner role at sign-on, so every login of the database can change every
-// object in it, and what it creates belongs to the owner. session_user, pg_stat_activity and the log still name the login.
+// Creates or updates the person's login. Variables: login, password (a SCRAM verifier).
 const LOGIN_SQL = String.raw`SELECT format('CREATE ROLE %I LOGIN', :'login')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'login') \gexec
 ALTER ROLE :"login" PASSWORD :'password';
-GRANT :"owner" TO :"login";
-ALTER ROLE :"login" IN DATABASE :"db" SET role = :'owner';
 ALTER ROLE :"login" SET statement_timeout = '2min';
 ALTER ROLE :"login" SET idle_in_transaction_session_timeout = '5min';
+`;
+
+// Lets the login use a database. Variables: login, owner, db. In that database the login switches to the owner role at
+// sign-on, so everything it creates belongs to the owner, and every session can change every object.
+const GRANT_SQL = String.raw`GRANT :"owner" TO :"login";
+ALTER ROLE :"login" IN DATABASE :"db" SET role = :'owner';
 ${AS_OWNER}
 GRANT CONNECT ON DATABASE :"db" TO :"login";
 RESET ROLE;
@@ -322,36 +367,39 @@ RESET ROLE;
 
 const SKILL_MD = `---
 name: agent-pg
-description: You have a PostgreSQL database of your own, reached with psql. Use it whenever keeping, organizing, sharing or querying information would help your work, such as notes, state, findings, plans, task lists or data you collect, across sessions and with other agents.
+description: You have PostgreSQL databases of your own, reached with psql - a user database that follows you across every project, and a database for the project you are working in, shared with the other agents working there. Use them whenever keeping, organizing, sharing or querying information would help, such as notes, learnings, state, findings, plans, task lists or data you collect.
 ---
 
-# Your database
+# Your databases
 
-\`psql\` in this environment connects to a PostgreSQL database that belongs to you. It holds only what you, and any other agents that share it, have put there. You own the database and its \`public\` schema, so you can create, change and drop tables, views, functions, schemas, indexes and triggers, and install trusted extensions such as \`pg_trgm\`, \`ltree\` and \`pgcrypto\`. How you organize it is up to you; nobody else depends on its layout.
+You have PostgreSQL databases that belong to you. They hold only what you and other agents have put there. You own each one and its \`public\` schema, so you can create, change and drop tables, views, functions, schemas, indexes and triggers, and install trusted extensions such as \`pg_trgm\`, \`ltree\` and \`pgcrypto\`. How you organize them is up to you.
 
-The connection needs no flags or password, because \`PGSERVICE\` and the files it names are already set. \`\\conninfo\` shows where you are connected.
+- **Your user database**, \`psql service=user\`, is reachable from anywhere, like user memory. Keep what is worth having in every project: what you learn about the person you work with, their preferences, and lessons that are not tied to one project.
+- **The project database**, \`agent-pg psql\` run inside the project folder, belongs to the project you are working in. Every agent working on the project uses it, and other projects may share it. Keep the project's own state, findings, plans and task lists there. \`agent-pg psql\` passes its arguments to psql, so \`agent-pg psql -c "..."\` and \`agent-pg psql -f file.sql\` work. Outside a project folder it connects to your user database.
+
+No passwords are needed. \`\\conninfo\` shows where you are connected, and \`agent-pg list\` shows every database and the projects that use them.
 
 Some facts that are useful to know:
 
 - **What is already there.** Earlier sessions may have left tables behind. \`\\dt+\`, \`\\dv\`, \`\\df\`, \`\\dn\` and \`\\d+ <name>\` show them, along with any comments written with \`COMMENT ON\`. \`\\dx\` lists the installed extensions.
-- **What has run before.** The \`pg_stat_statements\` view, when installed, lists every distinct statement that sessions of this database have run, with its call count, rows and timings.
-- **Who else is here.** Other agents may share the database at the same time. \`pg_stat_activity\` shows the current sessions, and \`session_user\` and \`application_name\` say which agent each one is. Your own name is in \`PGAPPNAME\`.
+- **What has run before.** The \`pg_stat_statements\` view, when installed, lists every distinct statement that sessions of the database have run, with its call count, rows and timings.
+- **Other agents.** Several agents may use a database at the same time; \`pg_stat_activity\` shows the sessions. They share one login, so if you work alongside other agents, set \`PGAPPNAME\` to your own name (\`PGAPPNAME=reviewer agent-pg psql ...\`), and \`application_name\` then says which agent each session and change belongs to.
 - **Limits.** \`\\drds\` shows the limits on your login. A statement that runs longer than \`statement_timeout\` is cancelled, and a session that stays idle inside an open transaction longer than \`idle_in_transaction_session_timeout\` is ended.
 - **Changes are logged.** The server records every statement that changes tables or data, with the session that sent it, for the person who runs it.
 
 ## Managing databases
 
-The \`agent-pg\` command set this database up, and it manages the server it runs on. \`agent-pg help\` lists its commands. These are the ones you are most likely to use:
+The \`agent-pg\` command manages these databases and the server they run on. \`agent-pg help\` lists its commands. These are the ones you are most likely to use:
 
 - \`agent-pg status\` shows whether the server is running and who is connected, and \`agent-pg up\` starts it if it is not.
-- \`agent-pg list\` shows every database on the server, with its logins, its size and the folders that use it.
+- \`agent-pg list\` shows every database on the server, with its size and the projects that use it.
 - \`agent-pg snapshot <db>\` saves a database to a file, which is worth doing before a large change.
-- \`agent-pg create <db>\` makes another database, and \`agent-pg init <folder> --db <db>\` gives a folder, and the agent working in it, a login to a database.
+- \`agent-pg init <folder>\` gives a project folder its own database, and \`agent-pg init <folder> --db <db>\` points it at an existing one.
 - \`agent-pg logs\` follows the server's log of changes.
 
-\`agent-pg admin\` connects as the server's administrator, who can read and change every database. You do not need it for your own database. \`restore\`, \`drop\` and \`destroy\` delete data for good, so ask the person running you before you run them.
+\`agent-pg admin\` connects as the server's administrator, who can read and change every database. You do not need it for your own databases. \`restore\`, \`drop\` and \`destroy\` delete data for good, so ask the person running you before you run them.
 
-If the database cannot be reached, or something here does not match what you find, tell the person running you rather than working around it.
+If a database cannot be reached, or something here does not match what you find, tell the person running you rather than working around it.
 `;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -379,9 +427,10 @@ function cmdUp(opts) {
       AGENT_PG_PORT: opts.port || cfg.AGENT_PG_PORT,
       // The image is fixed for the life of the data: Alpine and Debian images sort text differently, which breaks indexes.
       AGENT_PG_IMAGE: opts.image || cfg.AGENT_PG_IMAGE,
+      AGENT_PG_LOGIN: cfg.AGENT_PG_LOGIN,
     };
     if (opts.url) values.AGENT_PG_ADMIN_URL = opts.url;
-    else values.AGENT_PG_ADMIN_PASSWORD = newPassword();
+    else values.AGENT_PG_ADMIN_PASSWORD = crypto.randomBytes(16).toString('hex');
     setConfig(values);
     say(`wrote ${CONFIG}`);
   } else if (opts.url || opts.port || opts.image) {
@@ -415,10 +464,12 @@ function cmdDown() {
 
 async function cmdDestroy() {
   loadConfig(); notContainer("this server is not a container of agent-pg's: drop databases with agent-pg drop");
-  await confirm('Delete the server, every database in it and its connection files for good?', 'deleted');
+  await confirm('Delete the server, every database in it and its connection settings for good?', 'deleted');
   compose(['down', '--volumes']);
-  for (const f of [SERVICES, PASSFILE, LINKS, CONFIG, COMPOSE_FILE]) fs.rmSync(f, { force: true });
-  say('deleted; folders that agent-pg init set up need agent-pg init again');
+  writeBlock(SERVICE_FILE, '');
+  writeBlock(PASS_FILE, '', true);
+  for (const f of [LINKS, CONFIG, COMPOSE_FILE]) fs.rmSync(f, { force: true });
+  say('deleted; agent-pg init sets up the user database and projects again');
 }
 
 function cmdLogs(lines = '50') {
@@ -444,66 +495,72 @@ function needSuperuser(what) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Databases and logins.
+// Databases.
 
-function createDb(db) {
+// The person's login, created the first time with a password kept in the password file.
+function ensureLogin() {
+  let password = storedPassword();
+  if (!password) { password = crypto.randomBytes(16).toString('hex'); storePassword(password); }
+  adminSql(LOGIN_SQL, { login: cfg.AGENT_PG_LOGIN, password: scram(password) });
+}
+
+// Creates database db if needed, lets the login use it, and names it service in the service file.
+function provide(db, service) {
   ident(db, 'a database name');
+  checkServiceFree(service);
   adminSql(CREATE_SQL, { db, owner: `${db}_owner` });
   if (adminQuery("select count(*) from pg_database where datname = :'db'", { db }) !== '1') die(`could not create database ${db}`);
+  adminSql(GRANT_SQL, { login: cfg.AGENT_PG_LOGIN, owner: `${db}_owner`, db });
+  setService(service, db);
+}
+
+// The user database, as service "user".
+function initUser() {
+  ensureLogin();
+  provide(userDb(), 'user');
+}
+
+function cmdInit(folder, opts) {
+  ensureUp();
+  initUser();
+  if (opts.user) {
+    say(`user database ${userDb()} is ready: psql service=user reaches it from any folder`);
+    return check('user');
+  }
+  const dir = path.resolve(folder || '.');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) die(`no such folder: ${dir}`);
+  const links = readLinks();
+  const db = opts.db || links.find((l) => l.dir === dir)?.db || toName(path.basename(dir));
+  if (db === 'user' || db === userDb()) die('that is the user database; give the project another --db');
+  provide(db, db);
+  writeLinks([...links.filter((l) => l.dir !== dir), { dir, db }]);
+  say(`${dir} now uses database ${db}: agent-pg psql in the folder, or psql service=${db} anywhere`);
+  check(db, dir);
+}
+
+function check(service, cwd) {
+  run('psql', ['-X', 'service=' + service, '-c', 'select current_database() as database, session_user as login, current_user as acts_as'],
+    { check: false, cwd });
 }
 
 function cmdCreate(db) {
   if (!db) die('usage: agent-pg create <database>');
   ensureUp();
-  createDb(db);
-  say(`database ${db} is ready; connect a folder to it with agent-pg init <folder> --db ${db}`);
-}
-
-function cmdInit(folder, opts) {
-  const dir = path.resolve(folder || '.');
-  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) die(`no such folder: ${dir}`);
-  const db = opts.db || nameOfDir(dir);
-  const login = opts.login || nameOfDir(dir);
-  ident(db, 'a database name');
-  ident(login, 'a login name');
-  if (login.endsWith('_owner')) die('a login name cannot end in _owner');
-  // Folders with the same name would otherwise share a login, and the second would move the first to its database.
-  const other = readLinks().find((l) => l.login === login && l.dir !== dir);
-  if (other) die(`login ${login} already belongs to ${other.dir}; give this folder another with --login`);
-  ensureUp();
-  createDb(db);
-  const password = newPassword();
-  adminSql(LOGIN_SQL, { login, owner: `${db}_owner`, db, password: scram(password) });
-  writeService(login, db, password);
-  fs.appendFileSync(LINKS, `${dir}\t${login}\t${db}\n`);
-
-  // The folder gets no credentials: Claude Code's local settings point psql at the files in HOME_DIR.
-  const skillDir = path.join(dir, '.claude', 'skills', 'agent-pg');
-  fs.mkdirSync(skillDir, { recursive: true });
-  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), SKILL_MD);
-  const settingsFile = path.join(dir, '.claude', 'settings.local.json');
-  const settings = fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {};
-  settings.env = { ...settings.env, PGSERVICEFILE: SERVICES, PGPASSFILE: PASSFILE, PGSERVICE: login, PGAPPNAME: login };
-  settings.permissions ??= {};
-  settings.permissions.allow ??= [];
-  if (!settings.permissions.allow.includes('Bash(psql:*)')) settings.permissions.allow.push('Bash(psql:*)');
-  fs.writeFileSync(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
-
-  say(`${dir} now uses database ${db} as login ${login}`);
-  psqlAs(login, ['-X', '-c', 'select session_user as login, current_user as acts_as, current_database() as database'], dir);
+  ensureLogin();
+  provide(db, db);
+  say(`database ${db} is ready: psql service=${db}, or agent-pg init <folder> --db ${db} to make it a project's`);
 }
 
 function cmdList() {
   ensureUp();
   run('psql', ['-X', adminUrl(), '-c', `select d.datname as database,
-      coalesce((select string_agg(m.rolname, ', ' order by m.rolname) from pg_auth_members am join pg_roles m on m.oid = am.member
-                where am.roleid = d.datdba and m.rolcanlogin and am.inherit_option), '') as logins,
       case when has_database_privilege(d.datname, 'CONNECT') then pg_size_pretty(pg_database_size(d.datname)) end as size
     from pg_database d join pg_roles o on o.oid = d.datdba where o.rolname = d.datname || '_owner' order by 1`]);
   const links = readLinks().sort((a, b) => a.dir.localeCompare(b.dir));
+  console.log(`User database: ${userDb()}${readServices().user ? ' (psql service=user)' : ' (not set up: agent-pg init --user)'}`);
   if (links.length) {
-    console.log('Folders:');
-    for (const l of links) console.log(`  ${l.dir} -> ${l.db} (login ${l.login})`);
+    console.log('Projects:');
+    for (const l of links) console.log(`  ${l.dir} -> ${l.db}`);
   }
 }
 
@@ -512,25 +569,20 @@ async function cmdDrop(db) {
   ident(db, 'a database name');
   ensureUp();
   await confirm(`Drop database ${db} and every table in it for good?`, 'dropped');
-  // The logins that belong to no other database go with it; the administrator never does.
-  const logins = adminQuery(String.raw`select m.rolname from pg_auth_members am
-      join pg_roles m on m.oid = am.member join pg_roles o on o.oid = am.roleid
-    where o.rolname = :'owner' and m.rolcanlogin and am.inherit_option and m.rolname <> current_user
-      and not exists (select 1 from pg_auth_members a2 join pg_roles o2 on o2.oid = a2.roleid
-                      where a2.member = m.oid and a2.inherit_option and o2.rolname <> :'owner' and o2.rolname like '%\_owner')`,
-  { owner: `${db}_owner` }).split('\n').filter(Boolean);
   adminSql(`${AS_OWNER}\nDROP DATABASE IF EXISTS :"db" WITH (FORCE);\nRESET ROLE;\nDROP ROLE IF EXISTS :"owner";\n`,
     { db, owner: `${db}_owner` });
-  for (const login of logins) {
-    adminSql('DROP ROLE IF EXISTS :"login";', { login });
-    removeService(login);
-  }
-  say(`dropped database ${db}${logins.length ? ` and its logins: ${logins.join(' ')}` : ''}`);
+  const services = readServices();
+  for (const [name, s] of Object.entries(services)) if (s.dbname === db) delete services[name];
+  writeServices(services);
+  const links = readLinks();
+  writeLinks(links.filter((l) => l.db !== db));
+  const projects = links.filter((l) => l.db === db).map((l) => l.dir);
+  say(`dropped database ${db}${projects.length ? ` and its projects: ${projects.join(', ')}` : ''}`);
 }
 
 function cmdPsql(args) {
   loadConfig();
-  process.exit(psqlAs(loginHere(), args));
+  process.exit(run('psql', ['service=' + serviceHere(), ...args], { check: false }).status ?? 1);
 }
 
 function cmdAdmin(args) {
@@ -568,10 +620,11 @@ async function cmdRestore(db, file) {
 function cmdConfig() {
   loadConfig();
   console.log(`agent-pg ${VERSION}
-folder       ${HOME_DIR}  (set AGENT_PG_HOME to use another)
-config       ${CONFIG}
-services     ${SERVICES}
-passwords    ${PASSFILE}
+login        ${cfg.AGENT_PG_LOGIN}
+user db      ${userDb()}  (psql service=user)
+config       ${CONFIG}  (set AGENT_PG_HOME to use another folder)
+services     ${SERVICE_FILE}
+passwords    ${PASS_FILE}
 snapshots    ${SNAPSHOTS}
 server       ${remote() ? 'an existing server, from AGENT_PG_ADMIN_URL' : `a container on 127.0.0.1:${cfg.AGENT_PG_PORT}, image ${cfg.AGENT_PG_IMAGE}`}`);
 }
@@ -590,21 +643,20 @@ function confirm(question, what) {
   });
 }
 
-const USAGE = `agent-pg ${VERSION}: give an AI agent a PostgreSQL database of its own
+const USAGE = `agent-pg ${VERSION}: give AI agents PostgreSQL databases of their own
 
-Set up a folder (starts the server the first time):
-  agent-pg init [folder] [--db NAME] [--login NAME]
-      Creates the folder's database (named after the folder unless --db names one) and a login for it, and writes
-      .claude/settings.local.json and the agent-pg skill, so psql in the folder reaches the database. Give several
-      folders the same --db to let their agents share one database.
+Set up (starts the server the first time):
+  agent-pg init --user                 Your user database, reached from anywhere with psql service=user
+  agent-pg init [folder] [--db NAME]   A project database, reached with agent-pg psql in the project. It is named
+                                       after the folder unless --db names one; projects with the same --db share it
 
 Databases:
-  agent-pg list                        Databases, their logins and sizes, and the folders set up
-  agent-pg create <db>                 Create a database without setting up a folder
-  agent-pg drop <db>                   Drop a database and the logins only it used
+  agent-pg list                        Databases, their sizes, and the projects set up
+  agent-pg create <db>                 Create a database, reached with psql service=<db>
+  agent-pg drop <db>                   Drop a database
   agent-pg snapshot <db>               Save a database to the snapshots folder
   agent-pg restore <db> <file>         Replace a database with a snapshot
-  agent-pg psql [args]                 psql as the current folder's login
+  agent-pg psql [args]                 psql to the current project's database, or the user database
   agent-pg admin [db] [args]           psql as the administrator
 
 Server:
@@ -614,17 +666,16 @@ Server:
   agent-pg down | destroy | status | logs [lines]
 
 Other:
-  agent-pg skill                       Print the skill, to install it for another agent
-  agent-pg config                      Show where agent-pg keeps its files
+  agent-pg skill                       Print instructions for an agent, to install as a skill or in AGENTS.md
+  agent-pg config                      Show where agent-pg keeps its settings`;
 
-Files live in ${HOME_DIR}.`;
-
-// Splits arguments into positional ones and the --name value options a command accepts.
-function parse(args, names) {
+// Splits arguments into positional ones and the --name options a command accepts; flags take no value.
+function parse(args, names, flags = []) {
   const opts = {}, rest = [];
   for (let i = 0; i < args.length; i++) {
     const name = args[i].startsWith('--') ? args[i].slice(2) : null;
     if (name === null) { rest.push(args[i]); continue; }
+    if (flags.includes(name)) { opts[name] = true; continue; }
     if (!names.includes(name)) die(`unknown option ${args[i]}`);
     if (args[i + 1] === undefined) die(`${args[i]} needs a value`);
     opts[name] = args[++i];
@@ -634,7 +685,12 @@ function parse(args, names) {
 
 async function main([command = 'help', ...args]) {
   switch (command) {
-    case 'init': { const { opts, rest } = parse(args, ['db', 'login']); if (rest.length > 1) die('init takes one folder'); return cmdInit(rest[0], opts); }
+    case 'init': {
+      const { opts, rest } = parse(args, ['db'], ['user']);
+      if (rest.length > 1) die('init takes one folder');
+      if (opts.user && (rest.length || opts.db)) die('init --user takes no folder or --db');
+      return cmdInit(rest[0], opts);
+    }
     case 'list': case 'ls': return cmdList();
     case 'create': return cmdCreate(args[0]);
     case 'drop': return cmdDrop(args[0]);

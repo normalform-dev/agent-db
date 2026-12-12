@@ -1,6 +1,11 @@
 # agent-pg
 
-agent-pg gives an AI agent a PostgreSQL database of its own. It runs one small, tuned PostgreSQL 18 server in Docker or Podman, keeps a database per project folder, and sets each folder up so that a bare `psql` there (such as the one Claude Code runs) reaches its database without flags or a password in the folder. A short skill tells the agent the database is its own, and the agent decides what to store and how.
+agent-pg gives AI agents PostgreSQL databases of their own. It runs one small, tuned PostgreSQL 18 server in Docker or Podman and gives you two kinds of database on it:
+
+- **A user database**, reachable from anywhere with `psql service=user`. It works like user memory: an agent keeps what is worth having in every project.
+- **A database per project**, reached with `agent-pg psql` inside the project folder. Every agent working on the project shares it, and several projects can share one.
+
+agent-pg works with any agent that can run a shell command. It writes connection details into libpq's standard files (`~/.pg_service.conf` and `~/.pgpass`), so `psql` and any other Postgres client find them, and it writes nothing into project folders or agent settings.
 
 ## Install
 
@@ -10,117 +15,112 @@ You need Node 18+, `psql` (`brew install libpq && brew link --force libpq` on ma
 git clone <repository URL> agent-pg && cd agent-pg && npm install -g .
 ```
 
-## Examples
+Then tell your agent about its databases. `agent-pg skill` prints a short set of instructions. You can install it as a skill, for example for Claude Code, or paste it into `AGENTS.md`:
 
-The output below is from real runs, with paths shortened.
-
-### Give a folder a database
-
-The first `init` starts the server. `init` then creates a database named after the folder and a login for it, and shows who the login acts as:
-
-```console
-$ cd ~/projects/research
-$ agent-pg init
-agent-pg: ~/projects/research now uses database research as login research
-  login   |    acts_as     | database
-----------+----------------+----------
- research | research_owner | research
+```bash
+mkdir -p ~/.claude/skills/agent-pg && agent-pg skill > ~/.claude/skills/agent-pg/SKILL.md
 ```
 
-From then on, plain `psql` in that folder reaches the database, which is what Claude Code runs:
+## Examples
+
+Output is from test runs, trimmed and with paths shortened.
+
+### Set up the user database
+
+The first `init` starts the server. It also creates your login and the user database:
 
 ```console
-$ psql -c "create table notes (id serial primary key, body text, created timestamptz default now())"
+$ agent-pg init --user
+agent-pg: user database user_adamshedivy is ready: psql service=user reaches it from any folder
+     database     |    login    |        acts_as
+------------------+-------------+------------------------
+ user_adamshedivy | adamshedivy | user_adamshedivy_owner
+```
+
+From then on, any agent in any folder can reach it:
+
+```console
+$ psql service=user -c "create table prefs (key text primary key, value text)"
 CREATE TABLE
 ```
 
-That works because `init` wrote `.claude/settings.local.json`, which points `psql` at the login without putting a password in the folder. It also wrote the skill to `.claude/skills/agent-pg/SKILL.md`.
+### Give a project a database
 
-```json
-{
-  "env": {
-    "PGSERVICEFILE": "/Users/you/.config/agent-pg/pg_service.conf",
-    "PGPASSFILE": "/Users/you/.config/agent-pg/pgpass",
-    "PGSERVICE": "research",
-    "PGAPPNAME": "research"
-  },
-  "permissions": { "allow": ["Bash(psql:*)"] }
-}
-```
-
-### Let two agents share a database
-
-Give both folders the same `--db`. Each folder gets its own login, and both act as the database's owner:
+`init` names the database after the folder, unless `--db` names one:
 
 ```console
-$ agent-pg init ~/projects/planner --db team
-agent-pg: ~/projects/planner now uses database team as login planner
-$ agent-pg init ~/projects/worker --db team
-agent-pg: ~/projects/worker now uses database team as login worker
+$ agent-pg init ~/projects/api
+agent-pg: ~/projects/api now uses database api: agent-pg psql in the folder, or psql service=api anywhere
 ```
 
-If the planner creates a `tasks` table, the worker can claim a task from it, and `session_user` records which agent did it:
+`agent-pg psql` finds the project from the current folder or any folder below it, and passes its arguments to `psql`. Outside a project, it connects to the user database:
 
 ```console
-$ cd ~/projects/worker
-$ agent-pg psql -c "update tasks set claimed_by = session_user where id = 1 returning *"
- id |     title     | claimed_by
-----+---------------+------------
-  1 | read the spec | worker
+$ cd ~/projects/api/src
+$ agent-pg psql -c "select current_database()"
+ current_database
+------------------
+ api
+```
+
+### Share a database between projects and agents
+
+Point a second project at the same database with `--db`:
+
+```console
+$ agent-pg init ~/projects/web --db api
+agent-pg: ~/projects/web now uses database api: agent-pg psql in the folder, or psql service=api anywhere
+```
+
+Every agent connects with your one login, so agents working side by side should set `PGAPPNAME` to their own names. The audit log and `pg_stat_activity` then show which agent did what:
+
+```console
+$ cd ~/projects/web
+$ PGAPPNAME=reviewer agent-pg psql -c "select count(*) from tasks"
 ```
 
 ### See what is on the server
 
 ```console
 $ agent-pg list
- database |     logins      |  size
-----------+-----------------+---------
- research | research        | 7998 kB
- team     | planner, worker | 8014 kB
+     database     |  size
+------------------+---------
+ api              | 7934 kB
+ user_adamshedivy | 7966 kB
 
-Folders:
-  ~/projects/planner -> team (login planner)
-  ~/projects/research -> research (login research)
-  ~/projects/worker -> team (login worker)
+User database: user_adamshedivy (psql service=user)
+Projects:
+  ~/projects/api -> api
+  ~/projects/web -> api
 ```
 
-### Save a database, and see who changed what
-
-```console
-$ agent-pg snapshot team
-~/.config/agent-pg/snapshots/team-20261212-105001.dump
-
-$ agent-pg restore team ~/.config/agent-pg/snapshots/team-20261212-105001.dump
-Replace database team with ~/.config/agent-pg/snapshots/team-20261212-105001.dump? Type yes: yes
-agent-pg: restored team from ~/.config/agent-pg/snapshots/team-20261212-105001.dump
-```
-
-`agent-pg logs` follows the audit log, which has one JSON line for each statement that changed something. This line is trimmed to its main fields:
-
-```console
-$ agent-pg logs 1
-{"timestamp":"2026-12-12 16:50:01.644 UTC","user":"worker","dbname":"team","message":"statement: update tasks set claimed_by = session_user where id = 1 returning *","application_name":"worker", ...}
-```
+`agent-pg snapshot <db>` saves a database to a file, and `agent-pg restore <db> <file>` brings it back. `agent-pg logs` follows the audit log, which has one JSON line, naming the login and the application, for each statement that changed something.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `init [folder] [--db NAME] [--login NAME]` | Gives a folder a database and a login |
-| `list` | Lists databases, logins, sizes and folders |
+| `init --user` | Sets up your user database |
+| `init [folder] [--db NAME]` | Gives a project folder a database, or points it at an existing one |
+| `psql [args]` | Runs `psql` on the current project's database, or the user database |
+| `list` | Lists databases, sizes and projects |
 | `create <db>` / `drop <db>` | Creates or drops a database (`drop` asks first) |
 | `snapshot <db>` / `restore <db> <file>` | Saves a database to a file, or replaces it from one |
-| `psql` / `admin [db]` | Runs `psql` as the folder's login, or as the administrator |
+| `admin [db]` | Runs `psql` as the administrator |
 | `up` / `down` / `destroy` / `status` / `logs` | Manages the server |
-| `skill` / `config` | Prints the skill, or where files are kept |
+| `skill` / `config` | Prints the agent instructions, or where settings are kept |
 
-## Files and credentials
+## How it works
 
-Project folders hold no secrets. Everything lives in `~/.config/agent-pg` (or `AGENT_PG_HOME`): the admin password, a `pg_service.conf` and a `pgpass` file with one entry per login, the generated `compose.yaml`, and snapshots. The `pgpass` file belongs to you, so any agent that reads it could sign on as another login. Logins record who did what, but they are not a security boundary between your agents.
+You have one login on the server, named after your OS user. Each database has an owner role, and your login acts as that role in each database, so agents can create, change and drop anything there. The login is not a superuser and cannot read the server's files.
+
+agent-pg adds a marked block to `~/.pg_service.conf` (one service per database, plus `user`) and to `~/.pgpass` (your login's password). It leaves the rest of those files alone and saves a copy of each the first time it changes it. Its own settings, such as the admin password, the project list and snapshots, live in `~/.config/agent-pg`.
+
+Separation between databases is for organization, not security. Query statistics stay per database, but your login can reach every database you have set up, so an agent that names another project's service can use that database.
 
 ## Server
 
-The server listens on 127.0.0.1:54340 and is tuned for many short sessions in about 1 GB of memory. Commits are asynchronous, so a crash can lose the last fraction of a second of commits but never corrupts data. `pg_stat_statements` records every query each database has run, and a JSON audit log records every statement that changes data, with the login that sent it (`agent-pg logs`). Statements from agent logins time out after 2 minutes.
+The server listens on 127.0.0.1:54340 and is tuned for many short sessions in about 1 GB of memory. Commits are asynchronous, so a crash can lose the last fraction of a second of commits but never corrupts data. `pg_stat_statements` records every query each database has run, and statements time out after 2 minutes.
 
 For pgvector, choose its image on the first `up`, before any `init`. The image cannot be changed later.
 
