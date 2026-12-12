@@ -18,9 +18,7 @@ const DEFAULT_IMAGE = 'docker.io/library/postgres:18-alpine';
 const PROJECT = 'agent-pg';
 
 const HOME_DIR = process.env.AGENT_PG_HOME ||
-  (process.platform === 'win32'
-    ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'agent-pg')
-    : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-pg'));
+  path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'agent-pg');
 const CONFIG = path.join(HOME_DIR, 'config');
 const SERVICES = path.join(HOME_DIR, 'pg_service.conf');
 const PASSFILE = path.join(HOME_DIR, 'pgpass');
@@ -32,7 +30,7 @@ function die(message) { console.error(`agent-pg: ${message}`); process.exit(1); 
 function say(message) { console.error(`agent-pg: ${message}`); }
 
 const INSTALL_HINTS = {
-  psql: 'psql is not installed. On macOS: brew install libpq && brew link --force libpq. On Debian or Ubuntu: apt install postgresql-client. On Windows: install PostgreSQL from postgresql.org and add its bin folder to PATH.',
+  psql: 'psql is not installed. On macOS: brew install libpq && brew link --force libpq. On Debian or Ubuntu: apt install postgresql-client.',
   pg_dump: 'pg_dump is not installed; it comes with psql.',
   pg_restore: 'pg_restore is not installed; it comes with psql.',
 };
@@ -77,7 +75,7 @@ function loadConfig() {
 
 function ensureHome() { fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 }); }
 
-// Writes a file that only the user can read. Windows ignores the mode, and libpq does not check it there.
+// Writes a file that only the user can read, as libpq requires of a password file.
 function writePrivate(file, text) {
   fs.writeFileSync(file, text, { mode: 0o600 });
   fs.chmodSync(file, 0o600);
