@@ -1,18 +1,22 @@
 # agent-pg
 
-agent-pg gives an AI agent a PostgreSQL database of its own. It is one bash script with nothing else to download: it runs one small, tuned PostgreSQL 18 server per user in Docker or Podman, keeps one database per project on it, and connects a project folder to its database. After `agent-pg init` in a folder, a bare `psql` there, such as the one Claude Code runs, reaches that folder's database with no flags, and the folder holds no password. A short skill, which `init` writes into the folder, tells the agent that the database is its own. What to store and how to lay it out are left to the agent, which already knows SQL and `psql` well.
+agent-pg gives an AI agent a PostgreSQL database of its own. It is a small Node command-line tool with no npm dependencies, so it runs the same way on macOS, Linux and Windows. It runs one small, tuned PostgreSQL 18 server per user in Docker or Podman, keeps one database per project on it, and connects a project folder to its database. After `agent-pg init` in a folder, a bare `psql` there, such as the one Claude Code runs, reaches that folder's database with no flags, and the folder holds no password. A short skill, which `init` writes into the folder, tells the agent that the database is its own. What to store and how to lay it out are left to the agent, which already knows SQL and `psql` well.
 
 The idea follows Anthropic's [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses): give Claude a general tool with a simple interface, such as SQL, and stay out of its way. In Anthropic's formalization of Fermat's Last Theorem, a team of 1,000 agents shared one Postgres database that nobody had told them how to use, and designed their own tables for assignments, notes and finished work.
 
 ## Install
 
-agent-pg needs bash, `psql`, `python3` and `openssl`, plus Docker or Podman for the local server. On macOS, `brew install libpq && brew link --force libpq` installs `psql`.
+agent-pg needs Node 18 or later and `psql` (with `pg_dump` and `pg_restore`, which come with it), plus Docker or Podman for the local server. On macOS, `brew install libpq && brew link --force libpq` installs `psql`. On Windows, the PostgreSQL installer from postgresql.org includes it; add its `bin` folder to `PATH`.
 
-Put the script anywhere and run its `install` command, which copies it to `~/.local/bin`:
+Clone the repository and install the command from it. `npm install -g .` links the clone into npm's global folder, so later changes to the clone take effect at once:
 
 ```bash
-chmod +x agent-pg && ./agent-pg install
+git clone <repository URL> agent-pg
+cd agent-pg
+npm install -g .
 ```
+
+Without installing, `node agent-pg.mjs <command>` in the clone runs the same tool. agent-pg has been tested on macOS with Podman; it is written to work on Linux and Windows, but has not been run there yet.
 
 ## Give a folder a database
 
@@ -32,7 +36,7 @@ Open Claude Code in the folder and it has its database. To try the connection yo
 
 ## Where credentials live
 
-Nothing secret goes into a project folder. agent-pg keeps its files in `~/.config/agent-pg` (or `$XDG_CONFIG_HOME/agent-pg`, or the folder in `AGENT_PG_HOME`), which only you can read:
+Nothing secret goes into a project folder. agent-pg keeps its files in `~/.config/agent-pg` (`$XDG_CONFIG_HOME/agent-pg` when that is set, and `%APPDATA%\agent-pg` on Windows), or in the folder that `AGENT_PG_HOME` names. On macOS and Linux only you can read the files that hold passwords:
 
 | File | What it holds |
 |---|---|
@@ -82,13 +86,12 @@ The administrator installs `pg_stat_statements` in each database. It lists every
 | `agent-pg destroy` | Deletes the server, every database and the connection files, after you type `yes` |
 | `agent-pg status` | Shows the container and who is connected |
 | `agent-pg logs [lines]` | Follows the audit log |
-| `agent-pg install [--bin-dir DIR]` | Copies the script to `~/.local/bin`, or DIR |
 | `agent-pg skill` | Prints the skill |
 | `agent-pg config` | Shows where agent-pg keeps its files |
 
 ## Performance
 
-The container definition is embedded in the script, with a comment beside each setting. The image is `postgres:18-alpine`, and the server is tuned for many short statements from many sessions within about 1 GB of memory: 256 MB of shared buffers, 8 MB of memory per sort, JIT compilation off because it slows short queries, and cost settings for SSD storage. Commits are asynchronous (`synchronous_commit=off`), so a crash can lose the last fraction of a second of commits, though it never corrupts the database.
+The container definition is written out in `agent-pg.mjs`, with a comment beside each setting. The image is `postgres:18-alpine`, and the server is tuned for many short statements from many sessions within about 1 GB of memory: 256 MB of shared buffers, 8 MB of memory per sort, JIT compilation off because it slows short queries, and cost settings for SSD storage. Commits are asynchronous (`synchronous_commit=off`), so a crash can lose the last fraction of a second of commits, though it never corrupts the database.
 
 On a MacBook with Podman, the first `init` starts the server and sets up the folder in about 3 seconds, and the idle container uses a few megabytes of memory. A 10-second `pgbench` run inside the container, with 50 concurrent clients and these settings, measured about 22,000 read-write and 178,000 read-only transactions per second. The server allows 200 connections, one per agent session; past a few hundred concurrent agents, put a connection pooler such as PgBouncer in front of it, or use a managed service that includes one.
 

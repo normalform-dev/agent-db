@@ -1,0 +1,16 @@
+{
+  "name": "agent-pg",
+  "version": "0.3.0",
+  "description": "Give an AI agent a PostgreSQL database of its own",
+  "private": true,
+  "license": "UNLICENSED",
+  "bin": {
+    "agent-pg": "agent-pg.mjs"
+  },
+  "files": [
+    "agent-pg.mjs"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
