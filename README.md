@@ -15,7 +15,7 @@ flowchart LR
     A3[Agent in any folder]
   end
   subgraph server[PostgreSQL 18 container, 127.0.0.1:54340]
-    U[(user_adamshedivy<br/>user database)]
+    U[(user_alice<br/>user database)]
     P[(api<br/>project database)]
   end
   A1 -- agent-pg psql --> P
@@ -54,10 +54,10 @@ The first `init` starts the server. `init --user` then creates your login and yo
 
 ```console
 $ agent-pg init --user
-agent-pg: user database user_adamshedivy is ready: psql service=user reaches it from any folder
-     database     |    login    |        acts_as
-------------------+-------------+------------------------
- user_adamshedivy | adamshedivy | user_adamshedivy_owner
+agent-pg: user database user_alice is ready: psql service=user reaches it from any folder
+  database  | login |     acts_as
+------------+-------+------------------
+ user_alice | alice | user_alice_owner
 ```
 
 After that, an agent in any folder can create tables in the user database and read them back in a later session:
@@ -126,12 +126,12 @@ Every agent connects with your one login, so agents that work side by side shoul
 
 ```console
 $ agent-pg list
-     database     |  size
-------------------+---------
- api              | 8014 kB
- user_adamshedivy | 8022 kB
+  database  |  size
+------------+---------
+ api        | 8014 kB
+ user_alice | 8022 kB
 
-User database: user_adamshedivy (psql service=user)
+User database: user_alice (psql service=user)
 Projects:
   ~/projects/api -> api
   ~/projects/web -> api
@@ -157,7 +157,7 @@ agent-pg: restored api from ~/.config/agent-pg/snapshots/api-20261212-111355.dum
 The server logs every statement that changes a table or its data. `agent-pg logs` follows the log, which has one JSON line per statement. This line, trimmed to its main fields, shows the claim that `worker-1` made:
 
 ```json
-{"timestamp": "2026-12-12 17:13:55.675 UTC", "user": "adamshedivy", "dbname": "api", "application_name": "worker-1",
+{"timestamp": "2026-12-12 17:13:55.675 UTC", "user": "alice", "dbname": "api", "application_name": "worker-1",
  "message": "statement: update tasks set claimed_by = current_setting('application_name') where id = (...) returning id, title, claimed_by"}
 ```
 
@@ -182,8 +182,8 @@ You have one login on the server, named after your OS user. Each database is own
 
 ```mermaid
 flowchart TB
-  L[login: adamshedivy]
-  L -- acts as --> UO[user_adamshedivy_owner] -- owns --> UD[(user_adamshedivy)]
+  L[login: alice]
+  L -- acts as --> UO[user_alice_owner] -- owns --> UD[(user_alice)]
   L -- acts as --> AO[api_owner] -- owns --> AD[(api)]
   ADM[postgres administrator] -. creates .-> UO
   ADM -. creates .-> AO
@@ -204,14 +204,14 @@ agent-pg leaves the rest of `~/.pg_service.conf` and `~/.pgpass` alone, and it s
 [user]
 host=127.0.0.1
 port=54340
-dbname=user_adamshedivy
-user=adamshedivy
+dbname=user_alice
+user=alice
 
 [api]
 host=127.0.0.1
 port=54340
 dbname=api
-user=adamshedivy
+user=alice
 # <<< agent-pg <<<
 ```
 
