@@ -1,6 +1,6 @@
 # agent-pg
 
-agent-pg gives AI agents PostgreSQL databases of their own. It runs one small, tuned PostgreSQL 18 server in Docker or Podman, and it gives you two kinds of database on that server:
+agent-pg gives AI agents PostgreSQL databases of their own. There are two kinds of databases:
 
 - **The user database** is reachable from anywhere with `psql service=user`. It works like user memory: an agent keeps there what is worth having in every project, such as preferences and lessons learned.
 - **A project database** is reached with `agent-pg psql` inside the project's folder. Every agent that works on the project shares it, and several projects can share one.
