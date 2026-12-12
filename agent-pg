@@ -412,6 +412,10 @@ cmd_init() {
   : "${db:=$(name_of_dir "$dir")}" "${login:=$(name_of_dir "$dir")}"
   ident "$db" "a database name"; ident "$login" "a login name"
   [[ "$login" == *_owner ]] && die "a login name cannot end in _owner"
+  # Folders with the same name would otherwise share a login, and the second would move the first to its database.
+  local other
+  other="$(awk -F'\t' -v l="$login" -v d="$dir" '$2 == l && $1 != d { print $1; exit }' "$LINKS" 2>/dev/null || true)"
+  [[ -z "$other" ]] || die "login $login already belongs to $other; give this folder another with --login"
   ensure_up
   create_db "$db"
   local password

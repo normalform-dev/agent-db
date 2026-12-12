@@ -104,7 +104,7 @@ The default image has no pgvector. To use the pgvector image, choose it on the f
 agent-pg up --image docker.io/pgvector/pgvector:pg18
 ```
 
-The image is fixed for the life of the data, because the Alpine and Debian images sort text differently and switching between them breaks text indexes. To switch later, snapshot each database, `destroy`, `up` with the new image, and restore. pgvector is not a trusted extension, so an agent cannot install it, and agent-pg installs it as the administrator in every database whenever the image has it.
+The image is fixed for the life of the data, because the Alpine and Debian images sort text differently and switching between them breaks text indexes. agent-pg has no command to move existing databases to another image: a snapshot holds one database but not the logins and owner roles that `destroy` deletes, so switching means starting again. pgvector is not a trusted extension, so an agent cannot install it, and agent-pg installs it as the administrator in every database whenever the image has it.
 
 ## A managed or existing PostgreSQL server
 
