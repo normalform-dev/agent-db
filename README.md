@@ -24,7 +24,7 @@ agent-pg init
 The first `init` on a machine starts the server, which takes a few seconds. `init` then creates a database named after the folder (`research`) and a login for the folder, and writes two things into it:
 
 - `.claude/settings.local.json`, which points `psql` at the login through the variables `PGSERVICEFILE`, `PGPASSFILE`, `PGSERVICE` and `PGAPPNAME`, and allows `psql` to run without a permission prompt. Claude Code does not commit this file.
-- `.claude/skills/agent-pg/SKILL.md`, the skill.
+- `.claude/skills/agent-pg/SKILL.md`, the skill. It tells the agent that the database is its own and points it at the `agent-pg` commands, so the agent can check the server, list databases, take snapshots and set up other folders. It asks the agent to check with you before `restore`, `drop` or `destroy`. Claude Code still asks your permission before each `agent-pg` command, because `init` allows only `psql` without a prompt. A folder gets a newer skill when you run `init` there again.
 
 Open Claude Code in the folder and it has its database. To try the connection yourself, run `agent-pg psql` in the folder.
 

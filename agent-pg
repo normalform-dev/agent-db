@@ -286,6 +286,18 @@ Some facts that are useful to know:
 - **Limits.** `\drds` shows the limits on your login. A statement that runs longer than `statement_timeout` is cancelled, and a session that stays idle inside an open transaction longer than `idle_in_transaction_session_timeout` is ended.
 - **Changes are logged.** The server records every statement that changes tables or data, with the session that sent it, for the person who runs it.
 
+## Managing databases
+
+The `agent-pg` command set this database up, and it manages the server it runs on. `agent-pg help` lists its commands. These are the ones you are most likely to use:
+
+- `agent-pg status` shows whether the server is running and who is connected, and `agent-pg up` starts it if it is not.
+- `agent-pg list` shows every database on the server, with its logins, its size and the folders that use it.
+- `agent-pg snapshot <db>` saves a database to a file, which is worth doing before a large change.
+- `agent-pg create <db>` makes another database, and `agent-pg init <folder> --db <db>` gives a folder, and the agent working in it, a login to a database.
+- `agent-pg logs` follows the server's log of changes.
+
+`agent-pg admin` connects as the server's administrator, who can read and change every database. You do not need it for your own database. `restore`, `drop` and `destroy` delete data for good, so ask the person running you before you run them.
+
 If the database cannot be reached, or something here does not match what you find, tell the person running you rather than working around it.
 MD
 }
