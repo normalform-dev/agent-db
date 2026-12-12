@@ -229,8 +229,39 @@ For pgvector, choose the pgvector image on the first `up`, before any `init`. Th
 agent-pg up --image docker.io/pgvector/pgvector:pg18
 ```
 
-To use a PostgreSQL server that you already have, such as a managed one, pass an admin URL on the first `up`. The admin role needs `CREATEROLE` and `CREATEDB`, but it does not need to be a superuser. On such a server, `snapshot`, `restore` and the server commands do not apply. This mode has only been tested against a local server.
+## Hosting on a managed service
+
+agent-pg can keep its databases on a hosted PostgreSQL service, such as Neon, Supabase or Amazon RDS, instead of in a local container. This lets agents on different machines share the same databases. Everything else works the same way: `init` creates the databases and your login on the hosted server, and agents still connect with `psql service=user` and `agent-pg psql`.
+
+1. **Create the server and find its admin connection string.** The admin role needs `CREATEROLE` and `CREATEDB`, but it does not need to be a superuser. The default role that these services give you usually has both.
+
+2. **Point agent-pg at the server.** Pass the admin connection string to the first `up`. agent-pg checks that it can connect, and it saves the connection string in `~/.config/agent-pg/config`, which only you can read:
+
+   ```bash
+   agent-pg up --url 'postgresql://admin:secret@db.example.com:5432/postgres?sslmode=require'
+   ```
+
+   agent-pg connects with the URL's `sslmode`, or with `require` when the URL does not name one.
+
+3. **Set up the user database and your projects as usual:**
+
+   ```bash
+   agent-pg init --user
+   agent-pg init ~/projects/api
+   ```
+
+The `--url` option only applies to the first `up`. If you have already used agent-pg with the local container, either delete that setup with `agent-pg destroy` first, or keep both setups side by side by giving the hosted one its own settings folder:
 
 ```bash
+export AGENT_PG_HOME=~/.config/agent-pg-hosted
 agent-pg up --url 'postgresql://admin:secret@db.example.com:5432/postgres'
 ```
+
+Some things work differently on a hosted server:
+
+- **The provider runs the server.** `down`, `destroy` and `logs` refer to the local container, so agent-pg refuses them. The provider's console has the server's logs and settings.
+- **Use the provider's backups.** `snapshot` and `restore` need a superuser, which hosted services do not give you. Most services offer backups, point-in-time restore or database branches instead.
+- **Extensions depend on the provider.** agent-pg tries to install `pg_stat_statements` and `vector` in every database as the admin. If the service refuses, `init` prints a warning and carries on without them.
+- **Connections are limited.** Every agent session is one connection, and hosted plans often allow only a few dozen. If many agents work at once, connect through the service's connection pooler.
+
+This mode has been tested against a local server with a non-superuser admin, but not yet against a hosted service.
