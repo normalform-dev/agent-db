@@ -37,10 +37,15 @@ npm install -g .
 
 agent-pg has no npm dependencies, so `npm install -g .` only links the `agent-pg` command to your clone.
 
-Your agent also needs to know that it has these databases. `agent-pg skill` prints a short set of instructions that you can install wherever your agent reads them. For Claude Code, that is a skill folder; for many other agents, it is `AGENTS.md`:
+Your agent also needs to know that it has these databases. The repository includes a skill, `skills/agent-pg/SKILL.md`, that tells it so. The [skills CLI](https://github.com/vercel-labs/skills) installs it into Claude Code, Codex, Cursor and many other agents. With `-g`, the skill is installed for your user account, so every project gets it:
 
 ```bash
-mkdir -p ~/.claude/skills/agent-pg && agent-pg skill > ~/.claude/skills/agent-pg/SKILL.md
+npx skills add normalform-dev/agent-pg --skill agent-pg -g
+```
+
+For an agent that does not read skills, `agent-pg skill` prints the same instructions, which you can add to a file the agent does read, such as `AGENTS.md`:
+
+```bash
 agent-pg skill >> AGENTS.md
 ```
 
