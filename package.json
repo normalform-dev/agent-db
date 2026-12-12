@@ -1,14 +1,14 @@
 {
-  "name": "agent-pg",
-  "version": "0.4.0",
-  "description": "Give AI agents PostgreSQL databases of their own",
+  "name": "agent-db",
+  "version": "0.5.0",
+  "description": "Give AI agents databases of their own, in PostgreSQL or SQLite",
   "private": true,
   "license": "UNLICENSED",
   "bin": {
-    "agent-pg": "agent-pg.mjs"
+    "agent-db": "agent-db.mjs"
   },
   "files": [
-    "agent-pg.mjs",
+    "agent-db.mjs",
     "skills"
   ],
   "engines": {

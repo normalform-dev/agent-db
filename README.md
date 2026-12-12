@@ -1,11 +1,11 @@
-# agent-pg
+# agent-db
 
-agent-pg gives AI agents PostgreSQL databases of their own. There are two kinds of databases:
+agent-db gives AI agents databases of their own. Each database is either PostgreSQL or SQLite, and agent-db gives you two kinds:
 
-- **The user database** is reachable from anywhere with `psql service=user`. It works like user memory: an agent keeps there what is worth having in every project, such as preferences and lessons learned.
-- **A project database** is reached with `agent-pg psql` inside the project's folder. Every agent that works on the project shares it, and several projects can share one.
+- **The user database** is reachable from every project. It works like user memory: an agent keeps there what is worth having anywhere, such as preferences and lessons learned.
+- **A project database** belongs to one project folder. Every agent that works on the project shares it, and several projects can share one.
 
-agent-pg works with any agent that can run a shell command. It writes connection details into the standard PostgreSQL client files, `~/.pg_service.conf` and `~/.pgpass`, so `psql` and every other Postgres client can find them. It writes nothing into project folders or agent settings, and the agent decides what to store and how to organize it.
+Agents open either kind with one command, `agent-db sql`. It starts the database's own client, `psql` or `sqlite3`, and passes every argument through to it, so agents use the SQL and client commands they already know. agent-db works with any agent that can run a shell command, it writes nothing into project folders or agent settings, and the agent decides what to store and how to organize it.
 
 ```mermaid
 flowchart LR
@@ -14,176 +14,204 @@ flowchart LR
     A2[Agent in ~/projects/web]
     A3[Agent in any folder]
   end
-  subgraph server[PostgreSQL 18 container, 127.0.0.1:54340]
-    U[(user_alice<br/>user database)]
+  SQL{{agent-db sql}}
+  subgraph pg[PostgreSQL 18 container]
     P[(api<br/>project database)]
   end
-  A1 -- agent-pg psql --> P
-  A2 -- agent-pg psql --> P
-  A1 -. psql service=user .-> U
-  A2 -. psql service=user .-> U
-  A3 -- psql service=user --> U
+  subgraph files[~/.local/share/agent-db]
+    U[(user_alice.db<br/>user database)]
+  end
+  A1 --> SQL
+  A2 --> SQL
+  A3 --> SQL
+  SQL -- psql --> P
+  SQL -- sqlite3 --> U
 ```
+
+## Choosing an engine
+
+Each database picks its engine when it is created, and you can mix them: the user database can be SQLite while a project uses PostgreSQL. New databases use PostgreSQL unless you pass `--engine sqlite` or set `AGENT_DB_ENGINE=sqlite`.
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| Runs as | One small server in Docker or Podman, started when first needed | One file per database, with no server |
+| Good for | Many agents writing at once, extensions, an audit log of every change | A single agent or light sharing, and machines without Docker |
+| Concurrent writes | Many at once, with row locks | One at a time; `agent-db sql` waits up to five seconds for a lock |
+| Who did what | Each session's `PGAPPNAME` appears in the log and `pg_stat_activity` | Recorded only in your own columns |
+| Snapshots | `pg_dump` files | Consistent copies made with `.backup` |
 
 ## Install
 
-You need Node 18 or later, `psql`, and Docker or Podman. On macOS, `brew install libpq && brew link --force libpq` installs `psql`.
+You need Node 18 or later. PostgreSQL databases also need `psql` (`brew install libpq && brew link --force libpq` on macOS) and Docker or Podman. SQLite databases need `sqlite3`, which macOS includes.
 
 ```bash
-git clone https://github.com/normalform-dev/agent-pg.git
-cd agent-pg
+git clone https://github.com/normalform-dev/agent-db.git
+cd agent-db
 npm install -g .
 ```
 
-agent-pg has no npm dependencies, so `npm install -g .` only links the `agent-pg` command to your clone.
+agent-db has no npm dependencies, so `npm install -g .` only links the `agent-db` command to your clone.
 
-Your agent also needs to know that it has these databases. The repository includes a skill, `skills/agent-pg/SKILL.md`, that tells it so. The [skills CLI](https://github.com/vercel-labs/skills) installs it into Claude Code, Codex, Cursor and many other agents. With `-g`, the skill is installed for your user account, so every project gets it:
+Your agent also needs to know that it has these databases. The repository includes a skill, `skills/agent-db/SKILL.md`, that tells it so. The [skills CLI](https://github.com/vercel-labs/skills) installs it into Claude Code, Codex, Cursor and many other agents. With `-g`, the skill is installed for your user account, so every project gets it:
 
 ```bash
-npx skills add normalform-dev/agent-pg --skill agent-pg -g
+npx skills add normalform-dev/agent-db --skill agent-db -g
 ```
 
-For an agent that does not read skills, `agent-pg skill` prints the same instructions, which you can add to a file the agent does read, such as `AGENTS.md`:
+For an agent that does not read skills, `agent-db skill` prints the same instructions, which you can add to a file the agent does read, such as `AGENTS.md`:
 
 ```bash
-agent-pg skill >> AGENTS.md
+agent-db skill >> AGENTS.md
 ```
 
 ## Examples
 
-The output below comes from a real run. It has been trimmed, and paths are shortened to `~`.
+The output below comes from real runs. It has been trimmed, and paths are shortened to `~`.
 
 ### Set up the user database
 
-The first `init` starts the server. `init --user` then creates your login and your user database, and it connects once to show that everything works:
+`init --user` creates the user database and connects once to show that it works. Here it is a SQLite database:
 
 ```console
-$ agent-pg init --user
-agent-pg: user database user_alice is ready: psql service=user reaches it from any folder
-  database  | login |     acts_as
-------------+-------+------------------
- user_alice | alice | user_alice_owner
+$ agent-db init --user --engine sqlite
+agent-db: user database user_alice (sqlite) is ready: agent-db sql --user reaches it from any folder
+engine  version
+------  -------
+sqlite  3.51.0
 ```
 
-After that, an agent in any folder can create tables in the user database and read them back in a later session:
+From any folder, an agent can now write to it and read it back in a later session:
 
 ```console
-$ psql service=user -c "create table learnings (id serial primary key, topic text, note text, created timestamptz default now())"
-CREATE TABLE
-
-$ psql service=user -c "select topic, note from learnings"
- topic |             note
--------+-------------------------------
- style | prefers short commit messages
- tools | uses podman, not docker
+$ agent-db sql --user "create table prefs (key text primary key, value text)"
+$ agent-db sql --user "insert into prefs values ('commits', 'short messages')"
+$ agent-db sql --user "select * from prefs"
+commits|short messages
 ```
 
-### Give a project its own database
+### Give a project a PostgreSQL database
 
-`init` names a project's database after its folder unless you name one with `--db`:
+`init` names a project's database after its folder unless you name one with `--db`. The first PostgreSQL database starts the server, which takes a few seconds:
 
 ```console
-$ agent-pg init ~/projects/api
-agent-pg: ~/projects/api now uses database api: agent-pg psql in the folder, or psql service=api anywhere
+$ agent-db init ~/projects/api
+agent-db: PostgreSQL server running on 127.0.0.1:54340 (PostgreSQL 18.7)
+agent-db: ~/projects/api now uses postgres database api: agent-db sql in the folder
+ database | login |  acts_as
+----------+-------+-----------
+ api      | alice | api_owner
 ```
 
-`agent-pg psql` finds the project from the current folder or from any folder below it, and it passes its arguments on to `psql`. Outside a project, it connects to the user database:
+Inside the project folder, or any folder below it, `agent-db sql` opens the project's database and takes `psql`'s arguments:
 
 ```console
 $ cd ~/projects/api/src
-$ agent-pg psql -c "select id, title, claimed_by from tasks order by id"
- id |        title        | claimed_by
-----+---------------------+------------
-  1 | design the schema   | worker-1
-  2 | write the migration | worker-2
-  3 | review the API      |
+$ agent-db sql -c "create table tasks (id serial primary key, title text, claimed_by text)"
+CREATE TABLE
+```
+
+### Give a project a SQLite database
+
+The same command with `--engine sqlite` creates a file instead, and `agent-db sql` then takes `sqlite3`'s arguments:
+
+```console
+$ agent-db init ~/projects/notes --engine sqlite
+agent-db: ~/projects/notes now uses sqlite database notes: agent-db sql in the folder
+
+$ cd ~/projects/notes
+$ agent-db sql "create table tasks (id integer primary key, title text, claimed_by text)"
+$ agent-db sql "insert into tasks (title) values ('a'), ('b')"
+$ agent-db sql -header -column "select * from tasks"
+id  title  claimed_by
+--  -----  ----------
+1   a
+2   b
 ```
 
 ### Share a database between projects and agents
 
-A second project uses the same database when you give it the same `--db`:
+A second project uses an existing database when you give it the same `--db`. The database keeps its engine:
 
 ```console
-$ agent-pg init ~/projects/web --db api
-agent-pg: ~/projects/web now uses database api: agent-pg psql in the folder, or psql service=api anywhere
+$ agent-db init ~/projects/web --db api
+agent-db: ~/projects/web now uses postgres database api: agent-db sql in the folder
 ```
 
-Agents coordinate through tables rather than through messages. In this example, two workers each claim the next open task. `for update skip locked` makes PostgreSQL skip a row that another worker is claiming at the same moment, so the two workers never get the same task:
+On PostgreSQL, agents that work side by side should each set `PGAPPNAME` to their own name, so that the audit log and `pg_stat_activity` show which agent did what:
 
 ```console
 $ cd ~/projects/web
-$ PGAPPNAME=worker-1 agent-pg psql -c "update tasks set claimed_by = current_setting('application_name')
-    where id = (select id from tasks where claimed_by is null order by id limit 1 for update skip locked)
-    returning id, title, claimed_by"
- id |       title       | claimed_by
-----+-------------------+------------
-  1 | design the schema | worker-1
-
-$ PGAPPNAME=worker-2 agent-pg psql -c "...the same statement..."
- id |        title        | claimed_by
-----+---------------------+------------
-  2 | write the migration | worker-2
+$ PGAPPNAME=worker-1 agent-db sql -At -c "insert into tasks (title) values ('x') returning current_database(), current_setting('application_name')"
+api|worker-1
 ```
 
-Every agent connects with your one login, so agents that work side by side should each set `PGAPPNAME` to their own name. The audit log and `pg_stat_activity` then show which agent did what.
+Agents coordinate through tables rather than messages. On PostgreSQL, `for update skip locked` lets several workers claim tasks from one table without ever getting the same one. On SQLite, a writer waits for the previous one to finish; in a test, five sessions that wrote at the same moment all succeeded.
 
-### See what is on the server
+### See what is there
+
+`agent-db list` shows each database with its engine, its size, and the native command that reaches it:
 
 ```console
-$ agent-pg list
-  database  |  size
-------------+---------
- api        | 8014 kB
- user_alice | 8022 kB
+$ agent-db list
+database    engine    size    native client
+----------  --------  ------  ---------------------------------------------
+api         postgres  7.7 MB  psql service=api
+notes       sqlite    8.0 kB  sqlite3 ~/.local/share/agent-db/notes.db
+user_alice  sqlite    12 kB   sqlite3 ~/.local/share/agent-db/user_alice.db
 
-User database: user_alice (psql service=user)
+User database: user_alice
 Projects:
   ~/projects/api -> api
+  ~/projects/notes -> notes
   ~/projects/web -> api
 ```
 
-`agent-pg status` shows the container and who is connected, and `agent-pg config` shows where agent-pg keeps each of its files.
+### Use the native client instead
+
+`agent-db sql` is the usual way in, but agents and people can also use `psql` or `sqlite3` directly. `agent-db which` prints the command for the current folder's database:
+
+```console
+$ cd ~/projects/api && agent-db which
+psql service=api
+$ cd ~/projects/notes && agent-db which
+sqlite3 ~/.local/share/agent-db/notes.db
+```
 
 ### Save and restore a database
 
-A snapshot is a file that holds one whole database. Restoring it drops the database and creates it again from the file, so anything made after the snapshot is gone:
+A snapshot is a file that holds one whole database, for either engine. Restoring it replaces the database, so anything made after the snapshot is gone:
 
 ```console
-$ agent-pg snapshot api
-~/.config/agent-pg/snapshots/api-20261212-111355.dump
+$ agent-db snapshot notes
+~/.config/agent-db/snapshots/notes-20261212-113327.db
 
-$ agent-pg restore api ~/.config/agent-pg/snapshots/api-20261212-111355.dump
-Replace database api with ~/.config/agent-pg/snapshots/api-20261212-111355.dump? Type yes: yes
-agent-pg: restored api from ~/.config/agent-pg/snapshots/api-20261212-111355.dump
-```
-
-### Read the audit log
-
-The server logs every statement that changes a table or its data. `agent-pg logs` follows the log, which has one JSON line per statement. This line, trimmed to its main fields, shows the claim that `worker-1` made:
-
-```json
-{"timestamp": "2026-12-12 17:13:55.675 UTC", "user": "alice", "dbname": "api", "application_name": "worker-1",
- "message": "statement: update tasks set claimed_by = current_setting('application_name') where id = (...) returning id, title, claimed_by"}
+$ agent-db restore notes ~/.config/agent-db/snapshots/notes-20261212-113327.db
+Replace sqlite database notes with ~/.config/agent-db/snapshots/notes-20261212-113327.db? Type yes: yes
+agent-db: restored notes from ~/.config/agent-db/snapshots/notes-20261212-113327.db
 ```
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `init --user` | Sets up your user database |
-| `init [folder] [--db NAME]` | Gives a project folder a database, or points it at an existing one |
-| `psql [args]` | Runs `psql` on the current project's database, or on the user database outside a project |
-| `list` | Lists the databases, their sizes, and the projects that use them |
-| `create <db>` / `drop <db>` | Creates or drops a database; `drop` asks first |
+| `init --user [--engine E]` | Sets up your user database |
+| `init [folder] [--db NAME] [--engine E]` | Gives a project folder a database, or points it at an existing one |
+| `sql [--user \| --db NAME] [args]` | Opens a database in `psql` or `sqlite3` and passes the arguments through |
+| `which [--user \| --db NAME]` | Prints the native client command for a database |
+| `list` | Lists the databases, their engines and sizes, and the projects that use them |
+| `create <db> [--engine E]` / `drop <db>` | Creates or drops a database; `drop` asks first |
 | `snapshot <db>` / `restore <db> <file>` | Saves a database to a file, or replaces it from one |
-| `admin [db]` | Runs `psql` as the server's administrator |
-| `up` / `down` / `destroy` | Starts the server, stops it, or deletes it with every database |
-| `status` / `logs` | Shows who is connected, or follows the audit log |
-| `skill` / `config` | Prints the agent instructions, or shows where agent-pg keeps its files |
+| `up` / `down` / `destroy` | Starts the PostgreSQL server, stops it, or deletes it with every PostgreSQL database |
+| `status` / `logs` / `admin [db]` | Shows who is connected, follows the audit log, or opens `psql` as the administrator |
+| `skill` / `config` | Prints the agent instructions, or shows where agent-db keeps its files |
 
 ## How it works
 
-You have one login on the server, named after your OS user. Each database is owned by its own role, such as `api_owner`, and your login switches to that role whenever it connects to that database. As a result, agents can create, change and drop anything in their databases, and everything they create belongs to the database rather than to a person. The login is not a superuser, so it cannot read the server's files or change its settings.
+agent-db keeps a list of every database with its engine, and a list of project folders with their databases. `agent-db sql` looks up the current folder, or the nearest folder above it, in that list. Outside a project, it opens the user database. Setting `AGENT_DB=<name>` overrides the lookup.
+
+A **SQLite database** is a file in `~/.local/share/agent-db/`. agent-db turns on write-ahead logging, so readers do not wait for a writer, and `agent-db sql` tells `sqlite3` to wait up to five seconds for another session's write lock.
+
+A **PostgreSQL database** lives on a server that runs in Docker or Podman. You have one login on that server, named after your OS user. Each database is owned by its own role, such as `api_owner`, and your login switches to that role whenever it connects to that database. As a result, agents can create, change and drop anything in their databases, and everything they create belongs to the database rather than to a person. The login is not a superuser.
 
 ```mermaid
 flowchart TB
@@ -194,79 +222,62 @@ flowchart TB
   ADM -. creates .-> AO
 ```
 
-agent-pg keeps its settings in three places:
+agent-db keeps its files in these places:
 
-| File | What agent-pg keeps there |
+| Place | What agent-db keeps there |
 |---|---|
-| `~/.pg_service.conf` | One service per database, plus `user`, inside a marked block |
-| `~/.pgpass` | Your login's password, inside a marked block |
-| `~/.config/agent-pg/` | The admin password, the list of projects, the generated `compose.yaml`, and snapshots |
+| `~/.config/agent-db/` | The list of databases and projects, the PostgreSQL admin password, the generated `compose.yaml`, and snapshots |
+| `~/.local/share/agent-db/` | SQLite database files |
+| `~/.pg_service.conf` | One service per PostgreSQL database, plus `user`, inside a marked block |
+| `~/.pgpass` | Your PostgreSQL login's password, inside a marked block |
 
-agent-pg leaves the rest of `~/.pg_service.conf` and `~/.pgpass` alone, and it saves a copy of each file the first time it changes it. The block in the service file looks like this:
+agent-db leaves the rest of `~/.pg_service.conf` and `~/.pgpass` alone, and it saves a copy of each file the first time it changes it. It does not set a default database for every program, because libpq would then fill in the port and login of your other `psql` connections too.
 
-```ini
-# >>> agent-pg: managed by agent-pg, edits are replaced >>>
-[user]
-host=127.0.0.1
-port=54340
-dbname=user_alice
-user=alice
+The databases are separated for organization, not for security. Your one PostgreSQL login can reach every PostgreSQL database you have set up, and SQLite files are readable by your user, so an agent that names another project's database can use it.
 
-[api]
-host=127.0.0.1
-port=54340
-dbname=api
-user=alice
-# <<< agent-pg <<<
-```
+## The PostgreSQL server
 
-agent-pg does not set a default database for every program. If it did, libpq would fill in the port and the login for your other `psql` connections too. That is why the user database is reached with `service=user` and a project database with `agent-pg psql`.
+The server listens on 127.0.0.1:54340 and is tuned for many short sessions within about 1 GB of memory. Commits are asynchronous, so a crash can lose the last fraction of a second of commits, but it never corrupts data. `pg_stat_statements` records every query that each database has run, the server logs every statement that changes data, and statements are cancelled after 2 minutes. Each setting has a comment in `agent-db.mjs` that explains it.
 
-The databases are separated for organization, not for security. Each database's query statistics stay with that database, but your one login can reach every database you have set up. An agent that names another project's service can therefore use that project's database.
-
-## The server
-
-The server listens on 127.0.0.1:54340 and is tuned for many short sessions within about 1 GB of memory. Commits are asynchronous, so a crash can lose the last fraction of a second of commits, but it never corrupts data. `pg_stat_statements` records every query that each database has run, and statements are cancelled after 2 minutes. Each setting has a comment in `agent-pg.mjs` that explains it.
-
-For pgvector, choose the pgvector image on the first `up`, before any `init`. The image cannot be changed later, because the two images sort text differently, which would break text indexes:
+For pgvector, choose the pgvector image on the first `up`, before any PostgreSQL database exists. The image cannot be changed later, because the two images sort text differently, which would break text indexes:
 
 ```bash
-agent-pg up --image docker.io/pgvector/pgvector:pg18
+agent-db up --image docker.io/pgvector/pgvector:pg18
 ```
 
 ## Hosting on a managed service
 
-agent-pg can keep its databases on a hosted PostgreSQL service, such as Neon, Supabase or Amazon RDS, instead of in a local container. This lets agents on different machines share the same databases. Everything else works the same way: `init` creates the databases and your login on the hosted server, and agents still connect with `psql service=user` and `agent-pg psql`.
+agent-db can keep its PostgreSQL databases on a hosted service, such as Neon, Supabase or Amazon RDS, instead of in a local container. This lets agents on different machines share the same databases. Everything else works the same way: `init` creates the databases and your login on the hosted server, and agents still connect with `agent-db sql`. SQLite databases stay local files either way.
 
 1. **Create the server and find its admin connection string.** The admin role needs `CREATEROLE` and `CREATEDB`, but it does not need to be a superuser. The default role that these services give you usually has both.
 
-2. **Point agent-pg at the server.** Pass the admin connection string to the first `up`. agent-pg checks that it can connect, and it saves the connection string in `~/.config/agent-pg/config`, which only you can read:
+2. **Point agent-db at the server.** Pass the admin connection string to the first `up`. agent-db checks that it can connect, and it saves the connection string in `~/.config/agent-db/config`, which only you can read:
 
    ```bash
-   agent-pg up --url 'postgresql://admin:secret@db.example.com:5432/postgres?sslmode=require'
+   agent-db up --url 'postgresql://admin:secret@db.example.com:5432/postgres?sslmode=require'
    ```
 
-   agent-pg connects with the URL's `sslmode`, or with `require` when the URL does not name one.
+   agent-db connects with the URL's `sslmode`, or with `require` when the URL does not name one.
 
 3. **Set up the user database and your projects as usual:**
 
    ```bash
-   agent-pg init --user
-   agent-pg init ~/projects/api
+   agent-db init --user
+   agent-db init ~/projects/api
    ```
 
-The `--url` option only applies to the first `up`. If you have already used agent-pg with the local container, either delete that setup with `agent-pg destroy` first, or keep both setups side by side by giving the hosted one its own settings folder:
+The `--url` option only applies to the first `up`. If you have already used the local container, either delete it with `agent-db destroy` first, or keep both setups side by side by giving the hosted one its own settings folder:
 
 ```bash
-export AGENT_PG_HOME=~/.config/agent-pg-hosted
-agent-pg up --url 'postgresql://admin:secret@db.example.com:5432/postgres'
+export AGENT_DB_HOME=~/.config/agent-db-hosted
+agent-db up --url 'postgresql://admin:secret@db.example.com:5432/postgres'
 ```
 
 Some things work differently on a hosted server:
 
-- **The provider runs the server.** `down`, `destroy` and `logs` refer to the local container, so agent-pg refuses them. The provider's console has the server's logs and settings.
-- **Use the provider's backups.** `snapshot` and `restore` need a superuser, which hosted services do not give you. Most services offer backups, point-in-time restore or database branches instead.
-- **Extensions depend on the provider.** agent-pg tries to install `pg_stat_statements` and `vector` in every database as the admin. If the service refuses, `init` prints a warning and carries on without them.
+- **The provider runs the server.** `down`, `destroy` and `logs` refer to the local container, so agent-db refuses them. The provider's console has the server's logs and settings.
+- **Use the provider's backups.** `snapshot` and `restore` of a PostgreSQL database need a superuser, which hosted services do not give you. Most services offer backups, point-in-time restore or database branches instead.
+- **Extensions depend on the provider.** agent-db tries to install `pg_stat_statements` and `vector` in every database as the admin. If the service refuses, `init` prints a warning and carries on without them.
 - **Connections are limited.** Every agent session is one connection, and hosted plans often allow only a few dozen. If many agents work at once, connect through the service's connection pooler.
 
 This mode has been tested against a local server with a non-superuser admin, but not yet against a hosted service.
