@@ -1,93 +1,119 @@
 # agent-pg
 
-agent-pg gives an AI agent a PostgreSQL database of its own. One command starts a small, tuned PostgreSQL 18 server in Docker or Podman, creates a role and a database that the agent owns, and sets up `psql` in this folder so that it connects with no flags or password. A short skill tells the agent that the database is its own. Everything else, such as what to store and how to lay it out, is left to the agent, which already knows SQL and `psql` well.
+agent-pg gives an AI agent a PostgreSQL database of its own. It is one bash script with nothing else to download: it runs one small, tuned PostgreSQL 18 server per user in Docker or Podman, keeps one database per project on it, and connects a project folder to its database. After `agent-pg init` in a folder, a bare `psql` there, such as the one Claude Code runs, reaches that folder's database with no flags, and the folder holds no password. A short skill, which `init` writes into the folder, tells the agent that the database is its own. What to store and how to lay it out are left to the agent, which already knows SQL and `psql` well.
 
 The idea follows Anthropic's [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses): give Claude a general tool with a simple interface, such as SQL, and stay out of its way. In Anthropic's formalization of Fermat's Last Theorem, a team of 1,000 agents shared one Postgres database that nobody had told them how to use, and designed their own tables for assignments, notes and finished work.
 
-## Quick start
+## Install
 
-You need Docker or Podman, `psql`, and `python3`. On macOS, `brew install libpq && brew link --force libpq` installs `psql`.
+agent-pg needs bash, `psql`, `python3` and `openssl`, plus Docker or Podman for the local server. On macOS, `brew install libpq && brew link --force libpq` installs `psql`.
 
-```bash
-./agent-pg up
-```
-
-The command starts the container, creates the role and database `agent`, and prints who `psql` connects as. It takes a few seconds, and running it again changes nothing that already exists. Then open Claude Code in this folder:
+Put the script anywhere and run its `install` command, which copies it to `~/.local/bin`:
 
 ```bash
-claude
+chmod +x agent-pg && ./agent-pg install
 ```
 
-Claude Code reads `.claude/settings.local.json`, which `up` wrote. It sets `PGSERVICE` and the files it names, so every `psql` that Claude runs reaches the agent's database, and it allows `psql` without a permission prompt. The skill in `skill/SKILL.md` is linked into `.claude/skills/agent-pg`.
+## Give a folder a database
 
-To use the skill with another agent or in another folder, copy `skill/` into that agent's skills folder and set the same four variables there: `PGSERVICEFILE`, `PGPASSFILE`, `PGSERVICE` and `PGAPPNAME`.
+```bash
+cd ~/projects/research
+agent-pg init
+```
 
-## What the agent can do
+The first `init` on a machine starts the server, which takes a few seconds. `init` then creates a database named after the folder (`research`) and a login for the folder, and writes two things into it:
 
-The `agent` role owns the database and its `public` schema. It can therefore create, change and drop any table, view, function, schema, index or trigger, and install trusted extensions such as `pg_trgm`, `ltree`, `hstore` and `pgcrypto`. It is not a superuser, so it cannot read the server's files or drop the server's other databases. That boundary holds inside the database only: `.env`, which holds the administrator's password, sits in the same folder that the agent works in, so an agent with shell access could read it. Keep the agent in its own folder or sandbox when the boundary matters. Two limits apply to its sessions, and the agent can see them with `\drds`: a statement is cancelled after 2 minutes, and a session that sits idle inside an open transaction is ended after 5, so a stalled agent cannot hold locks that other agents wait on.
+- `.claude/settings.local.json`, which points `psql` at the login through the variables `PGSERVICEFILE`, `PGPASSFILE`, `PGSERVICE` and `PGAPPNAME`, and allows `psql` to run without a permission prompt. Claude Code does not commit this file.
+- `.claude/skills/agent-pg/SKILL.md`, the skill.
 
-The administrator installs `pg_stat_statements`, which lists every distinct statement the server has run with its call count and timings. The agent can read it for every session, which is the database's own record of the queries that worked.
+Open Claude Code in the folder and it has its database. To try the connection yourself, run `agent-pg psql` in the folder.
+
+`init` takes `--db NAME` to use a database with another name, and `--login NAME` for the login. To give the skill to an agent that is not Claude Code, print it with `agent-pg skill`, and set the same four variables in that agent's environment.
+
+## Where credentials live
+
+Nothing secret goes into a project folder. agent-pg keeps its files in `~/.config/agent-pg` (or `$XDG_CONFIG_HOME/agent-pg`, or the folder in `AGENT_PG_HOME`), which only you can read:
+
+| File | What it holds |
+|---|---|
+| `config` | The server's port and image, and the administrator's password or URL |
+| `pg_service.conf` | One libpq service per login, named after the login: host, port, database and user |
+| `pgpass` | Each login's password, in libpq's password-file format |
+| `links` | Which folder uses which login and database, for `agent-pg list` |
+| `compose.yaml` | The server's container definition, written by `up` |
+| `snapshots/` | Saved databases |
+
+A folder's `.claude/settings.local.json` names these files by their full paths, so `psql` finds them from any folder the agent works in. `agent-pg config` prints where they are.
+
+## Several agents and several projects
+
+Each `init` makes one login. Several folders can share one database by naming it, so their agents work in the same tables:
+
+```bash
+agent-pg init ~/agents/planner --db team
+agent-pg init ~/agents/worker-1 --db team
+agent-pg init ~/agents/worker-2 --db team
+```
+
+Each database has an owner role, such as `team_owner`, that owns everything in it. Each login switches to that role when it signs on to the database, so every agent can read and change every object, while `session_user`, `pg_stat_activity` and the audit log still name the login that did it. PostgreSQL's transactions and row locks handle concurrent writes, and patterns such as `SELECT ... FOR UPDATE SKIP LOCKED` let agents claim work from a shared table.
+
+Databases are separate from one another: a login can connect only to its own database, and `pg_stat_statements` shows each database's agents only the statements of their own database. All passwords sit in one `pgpass` file that belongs to you, though, so an agent that reads that file could sign on as another login. The logins record who did what; they do not keep agents on the same machine from posing as each other.
+
+## What an agent can do
+
+An agent's login acts as its database's owner, so it can create, change and drop any table, view, function, schema, index or trigger, and install trusted extensions such as `pg_trgm`, `ltree`, `hstore` and `pgcrypto`. It is not a superuser: it cannot read the server's files, or reach another database. Two limits apply to its sessions, and the agent can see them with `\drds`: a statement is cancelled after 2 minutes, and a session that sits idle inside an open transaction is ended after 5, so a stalled agent cannot hold locks that other agents wait on.
+
+The administrator installs `pg_stat_statements` in each database. It lists every distinct statement that the database's sessions have run, with its call count and timings, which is the database's own record of the queries that worked.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `./agent-pg up` | Starts PostgreSQL, creates the role and database, and writes the connection files |
-| `./agent-pg down` | Stops the container and keeps the data |
-| `./agent-pg destroy` | Deletes the container and its data, after you type `yes` |
-| `./agent-pg psql [args]` | Runs `psql` as the agent |
-| `./agent-pg admin [args]` | Runs `psql` as the administrator |
-| `./agent-pg add-agent <name>` | Gives one more agent its own login to the same database |
-| `./agent-pg snapshot` | Saves the database to `snapshots/` with `pg_dump` |
-| `./agent-pg restore <file>` | Drops the database and creates it again from a snapshot, after you type `yes` |
-| `./agent-pg logs [lines]` | Follows the audit log |
-| `./agent-pg status` | Shows the container and who is connected |
-
-## Several agents on one database
-
-`./agent-pg add-agent researcher_2` creates a login called `researcher_2`, adds a section for it to `.pg_service.conf`, and prints the variables to set in that agent's environment. The login switches to the `agent` role when it signs on, so every agent can read and change every object, and the objects any agent creates belong to `agent`. Each agent keeps its own identity, though: `session_user`, `pg_stat_activity` and the audit log all name the login, and `PGAPPNAME` names the session. Every login's password is in the one `.pgpass` file, so an agent that reads the file could sign on as another; the identity records who did what, and does not stop an agent from posing as another. PostgreSQL's transactions and row locks handle the concurrent writes, and patterns such as `SELECT ... FOR UPDATE SKIP LOCKED` let agents claim work from a shared table.
-
-Each agent session is one connection, and the server allows 200. Past a few hundred concurrent agents, put a connection pooler such as PgBouncer in front of the server, or use a managed service that includes one.
+| `agent-pg init [folder] [--db NAME] [--login NAME]` | Sets up a folder, as described above |
+| `agent-pg list` | Lists the databases, their logins and sizes, and the folders set up |
+| `agent-pg create <db>` | Creates a database without setting up a folder |
+| `agent-pg drop <db>` | Drops a database, with the logins that no other database uses, after you type `yes` |
+| `agent-pg snapshot <db>` | Saves a database to `snapshots/` |
+| `agent-pg restore <db> <file>` | Drops a database and creates it again from a snapshot, after you type `yes` |
+| `agent-pg psql [args]` | Runs `psql` as the current folder's login |
+| `agent-pg admin [db] [args]` | Runs `psql` as the administrator |
+| `agent-pg up [--port N] [--image IMAGE] [--url URL]` | Starts the server. `init` runs it the first time, so you need it only to choose options, which apply to the first `up` only |
+| `agent-pg down` | Stops the server and keeps the data |
+| `agent-pg destroy` | Deletes the server, every database and the connection files, after you type `yes` |
+| `agent-pg status` | Shows the container and who is connected |
+| `agent-pg logs [lines]` | Follows the audit log |
+| `agent-pg install [--bin-dir DIR]` | Copies the script to `~/.local/bin`, or DIR |
+| `agent-pg skill` | Prints the skill |
+| `agent-pg config` | Shows where agent-pg keeps its files |
 
 ## Performance
 
-`compose.yaml` holds every setting with a comment saying why. The image is `postgres:18-alpine`, and the server is tuned for many short statements from many sessions within about 1 GB of memory: 256 MB of shared buffers, 8 MB of memory per sort, JIT compilation off because it slows short queries, and cost settings for SSD storage. Commits are asynchronous (`synchronous_commit=off`), so a crash can lose the last fraction of a second of commits, though it never corrupts the database. Set `synchronous_commit=on` if every commit must survive a crash.
+The container definition is embedded in the script, with a comment beside each setting. The image is `postgres:18-alpine`, and the server is tuned for many short statements from many sessions within about 1 GB of memory: 256 MB of shared buffers, 8 MB of memory per sort, JIT compilation off because it slows short queries, and cost settings for SSD storage. Commits are asynchronous (`synchronous_commit=off`), so a crash can lose the last fraction of a second of commits, though it never corrupts the database.
 
-On a MacBook with Podman, `up` starts a new database in under 3 seconds, and the idle container uses a few megabytes of memory. A 10-second `pgbench` run inside the container, with 50 concurrent clients and these settings, measured about 22,000 read-write transactions per second and 178,000 read-only transactions per second.
+On a MacBook with Podman, the first `init` starts the server and sets up the folder in about 3 seconds, and the idle container uses a few megabytes of memory. A 10-second `pgbench` run inside the container, with 50 concurrent clients and these settings, measured about 22,000 read-write and 178,000 read-only transactions per second. The server allows 200 connections, one per agent session; past a few hundred concurrent agents, put a connection pooler such as PgBouncer in front of it, or use a managed service that includes one.
 
 ## The audit log
 
-The server writes every DDL statement and every statement that changes data, with the login and application name of the session that sent it, to a JSON log in the data volume (`log_statement=mod`). Reads are left out because they are most of the traffic; set `log_statement=all` in `compose.yaml` to log them too. Statements that run longer than a second are logged as well. `./agent-pg logs` follows the newest file. The setup scripts send each password as a SCRAM verifier, which PostgreSQL stores as it is, so no password reaches the log or `pg_stat_statements`.
+The server writes every DDL statement and every statement that changes data, with the login and application name of the session that sent it, to a JSON log in the data volume. Reads are left out because they are most of the traffic. Statements that run longer than a second are logged too. `agent-pg logs` follows the newest file. agent-pg sends each password to the server as a SCRAM verifier, which PostgreSQL stores as it is, so no password reaches the log or `pg_stat_statements`.
 
 ## pgvector
 
-The default image has no pgvector. To use the pgvector image, choose it before the first `up`:
+The default image has no pgvector. To use the pgvector image, choose it on the first `up`, before any `init`:
 
 ```bash
-AGENT_PG_IMAGE=docker.io/pgvector/pgvector:pg18 ./agent-pg up
+agent-pg up --image docker.io/pgvector/pgvector:pg18
 ```
 
-`up` records the image in `.env`, because a database must stay on the image it was created with: the Alpine and Debian images sort text differently, and switching between them breaks text indexes. To switch later, take a snapshot, `destroy`, `up` with the new image, and `restore`. pgvector is not a trusted extension, so the agent cannot install it, and `up` installs it as the administrator whenever the image has it.
+The image is fixed for the life of the data, because the Alpine and Debian images sort text differently and switching between them breaks text indexes. To switch later, snapshot each database, `destroy`, `up` with the new image, and restore. pgvector is not a trusted extension, so an agent cannot install it, and agent-pg installs it as the administrator in every database whenever the image has it.
 
 ## A managed or existing PostgreSQL server
 
-The same setup works against a server you already run, such as Neon, Supabase or Amazon RDS. Set `AGENT_PG_ADMIN_URL` to the URL of a role that can create roles and databases, and `up` skips the container:
+agent-pg can use a server you already run, such as Neon, Supabase or Amazon RDS, instead of a container. Give the first `up` the URL of a role that can create roles and databases:
 
 ```bash
-AGENT_PG_ADMIN_URL='postgresql://admin:secret@db.example.com:5432/postgres' ./agent-pg up
+agent-pg up --url 'postgresql://admin:secret@db.example.com:5432/postgres'
 ```
 
-`up` then creates the role and database on that server and writes the same connection files, with the URL's `sslmode`, or `sslmode=require` when the URL names none. The server's settings, logs and backups are then the provider's, so `logs`, `down` and `destroy` do not apply.
+`init`, `create`, `drop`, `list` and `psql` then work against that server. The connection uses the URL's `sslmode`, or `require` when the URL names none. The server's settings, logs and backups are the provider's, so `down`, `destroy`, `logs`, `snapshot` and `restore` do not apply; use the provider's backups or branches instead.
 
-The administrator does not have to be a superuser, which most managed services do not offer: a role with `CREATEROLE` and `CREATEDB` is enough, and that is how this mode was tested, against the local container. Such a role cannot grant `pg_read_all_stats` or install `pg_stat_statements`, so `up` prints a warning for each and goes on. The agent then sees only its own sessions, and has `pg_stat_statements` only where the provider installs it, as Neon, Supabase and Amazon RDS let you do. The mode has not been tried against one of those services yet.
-
-## Files
-
-| Path | What it holds |
-|---|---|
-| `agent-pg` | The command |
-| `compose.yaml` | The container and the server's settings |
-| `sql/bootstrap.sql` | Creates the role and database; run by `up` |
-| `sql/add-agent.sql` | Creates one more agent's login; run by `add-agent` |
-| `skill/SKILL.md` | The skill that tells the agent the database is its own |
-| `.env`, `.pgpass`, `.pg_service.conf`, `.claude/settings.local.json` | Written by `up`, and kept out of git |
+The administrator does not have to be a superuser, which most managed services do not offer: a role with `CREATEROLE` and `CREATEDB` is enough. That is how this mode was tested, against the local container. Such a role cannot install `pg_stat_statements`, so agent-pg prints a warning and goes on; the agents then have it only where the provider installs it. The mode has not been tried against a hosted service yet.

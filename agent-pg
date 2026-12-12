@@ -1,45 +1,80 @@
 #!/usr/bin/env bash
-# agent-pg: start a PostgreSQL database that an agent owns, and connect psql in this folder to it.
-# Run ./agent-pg help for the commands.
+# agent-pg: give an AI agent a PostgreSQL database of its own.
+#
+# One file, no repository needed. It runs one small PostgreSQL server per user, in Docker or Podman (or uses a server
+# you already have), holds one database per project, and connects a project folder to its database so that a bare
+# psql there, such as the one Claude Code runs, reaches it with no flags and no password in the folder.
+# Run `agent-pg help` for the commands.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$ROOT"
+VERSION=0.2.0
+HOME_DIR="${AGENT_PG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-pg}"
+CONFIG="$HOME_DIR/config"
+SERVICES="$HOME_DIR/pg_service.conf"
+PASSFILE="$HOME_DIR/pgpass"
+LINKS="$HOME_DIR/links"
+COMPOSE_FILE="$HOME_DIR/compose.yaml"
+PROJECT=agent-pg
 
 die() { echo "agent-pg: $*" >&2; exit 1; }
-say() { echo "agent-pg: $*"; }
+say() { echo "agent-pg: $*" >&2; }
 
-# .env holds the passwords and settings that ./agent-pg up generated. Variables already set in the shell win.
-load_env() {
-  if [[ -f .env ]]; then
+# ---------------------------------------------------------------------------------------------------------------------
+# Configuration: $HOME_DIR/config holds KEY=VALUE lines, and doubles as the env file of the compose project.
+
+load_config() {
+  if [[ -f "$CONFIG" ]]; then
     while IFS='=' read -r key value; do
       [[ -z "$key" || "$key" == \#* ]] && continue
       [[ -z "${!key:-}" ]] && export "$key=$value"
-    done < .env
+    done < "$CONFIG"
   fi
-  : "${AGENT_PG_PORT:=54340}" "${AGENT_PG_ROLE:=agent}" "${AGENT_PG_DB:=agent}"
-  export AGENT_PG_PORT AGENT_PG_ROLE AGENT_PG_DB
+  : "${AGENT_PG_PORT:=54340}" "${AGENT_PG_IMAGE:=docker.io/library/postgres:18-alpine}"
+  export AGENT_PG_PORT AGENT_PG_IMAGE
 }
 
-need_psql() {
-  command -v psql >/dev/null || die "psql is not installed. On macOS: brew install libpq && brew link --force libpq. On Debian or Ubuntu: apt install postgresql-client."
+set_config() { # key value
+  mkdir -p "$HOME_DIR" && chmod 700 "$HOME_DIR"
+  touch "$CONFIG" && chmod 600 "$CONFIG"
+  grep -v "^$1=" "$CONFIG" > "$CONFIG.tmp" || true
+  echo "$1=$2" >> "$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG" && chmod 600 "$CONFIG"
 }
 
-# Docker or Podman, whichever is installed; set AGENT_PG_ENGINE to choose.
-compose() {
-  local engine="${AGENT_PG_ENGINE:-}"
-  if [[ -z "$engine" ]]; then
-    if command -v docker >/dev/null; then engine=docker
-    elif command -v podman >/dev/null; then engine=podman
-    else die "neither docker nor podman is installed"; fi
-  fi
-  PODMAN_COMPOSE_WARNING_LOGS=false "$engine" compose "$@"
+need() {
+  case "$1" in
+    psql) command -v psql >/dev/null || die "psql is not installed. On macOS: brew install libpq && brew link --force libpq. On Debian or Ubuntu: apt install postgresql-client." ;;
+    *) command -v "$1" >/dev/null || die "$1 is not installed" ;;
+  esac
 }
 
 remote() { [[ -n "${AGENT_PG_ADMIN_URL:-}" ]]; }
 
-# The SCRAM-SHA-256 verifier of a password, which PostgreSQL stores as it is. Sending the verifier instead of the password
-# keeps the password out of the server's log and out of pg_stat_statements, which every agent can read.
+# The administrator's URL, to database $1 (default: the server's postgres database, or the one in AGENT_PG_ADMIN_URL).
+admin_url() {
+  local db="${1:-}"
+  if remote; then
+    [[ -z "$db" ]] && { echo "$AGENT_PG_ADMIN_URL"; return; }
+    python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(u.urlunparse(p._replace(path="/" + sys.argv[2])))' "$AGENT_PG_ADMIN_URL" "$db"
+  else
+    [[ -n "${AGENT_PG_ADMIN_PASSWORD:-}" ]] || die "no server yet: run agent-pg up"
+    echo "postgresql://postgres:${AGENT_PG_ADMIN_PASSWORD}@127.0.0.1:${AGENT_PG_PORT}/${db:-postgres}"
+  fi
+}
+
+admin_psql() { PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 "$@"; }
+
+ident() { [[ "$1" =~ ^[a-z_][a-z0-9_]{0,50}$ ]] || die "$2 must be lower-case letters, digits and _, starting with a letter: $1"; }
+
+# A folder name as a database or login name: lower case, other characters as _.
+name_of_dir() {
+  local n
+  n="$(basename "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]+/_/g; s/^_+//; s/_+$//')"
+  [[ "$n" =~ ^[a-z_] ]] || n="a_$n"
+  echo "${n:0:50}"
+}
+
+# The SCRAM-SHA-256 verifier of a password. PostgreSQL stores a verifier as it is, so the password itself never reaches
+# the server, its log or pg_stat_statements.
 scram() {
   python3 - "$1" <<'PY'
 import base64, hashlib, hmac, os, sys
@@ -52,204 +87,520 @@ print(f"SCRAM-SHA-256${n}:{b64(salt)}${b64(hashlib.sha256(client).digest())}:{b6
 PY
 }
 
-# The administrator's URL, to the database named in $1 (default: the server's own postgres database, or the one in AGENT_PG_ADMIN_URL).
-admin_url() {
-  local db="${1:-}"
-  if remote; then
-    [[ -z "$db" ]] && { echo "$AGENT_PG_ADMIN_URL"; return; }
-    python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(u.urlunparse(p._replace(path="/" + sys.argv[2])))' "$AGENT_PG_ADMIN_URL" "$db"
-  else
-    echo "postgresql://postgres:${AGENT_PG_ADMIN_PASSWORD}@127.0.0.1:${AGENT_PG_PORT}/${db:-postgres}"
-  fi
-}
+# ---------------------------------------------------------------------------------------------------------------------
+# Connection files: one service per login in $SERVICES, its password in $PASSFILE. Both stay in $HOME_DIR, never in a
+# project folder.
 
-# Writes one [service] section and its password line, replacing any earlier ones with the same name.
-write_service() {
-  local name="$1" user="$2" password="$3" host port sslmode=""
+write_service() { # login db password
+  local login="$1" db="$2" password="$3" host port sslmode=""
   if remote; then
-    # sslmode comes from the URL, and is require when the URL names none.
     read -r host port sslmode < <(python3 -c 'import sys, urllib.parse as u; p = u.urlparse(sys.argv[1]); print(p.hostname, p.port or 5432, "sslmode=" + u.parse_qs(p.query).get("sslmode", ["require"])[0])' "$AGENT_PG_ADMIN_URL")
   else
     host=127.0.0.1 port="$AGENT_PG_PORT"
   fi
-  python3 - "$name" "$host" "$port" "$AGENT_PG_DB" "$user" "$sslmode" <<'PY'
-import re, sys
-name, host, port, db, user, ssl = sys.argv[1:]
-path = ".pg_service.conf"
-try: text = open(path).read()
-except FileNotFoundError: text = ""
-text = re.sub(r"(?ms)^\[%s\]\n.*?(?=^\[|\Z)" % re.escape(name), "", text).strip()
-section = f"[{name}]\nhost={host}\nport={port}\ndbname={db}\nuser={user}\n" + (ssl + "\n" if ssl else "")
-open(path, "w").write((text + "\n\n" if text else "") + section)
-PY
-  touch .pgpass && chmod 600 .pgpass
-  grep -v "^[^:]*:[^:]*:${AGENT_PG_DB}:${user}:" .pgpass > .pgpass.tmp || true
-  echo "${host}:${port}:${AGENT_PG_DB}:${user}:${password}" >> .pgpass.tmp
-  mv .pgpass.tmp .pgpass && chmod 600 .pgpass
+  remove_service "$login"
+  { echo "[$login]"; echo "host=$host"; echo "port=$port"; echo "dbname=$db"; echo "user=$login"; if [[ -n "$sslmode" ]]; then echo "$sslmode"; fi; echo; } >> "$SERVICES"
+  touch "$PASSFILE" && chmod 600 "$PASSFILE"
+  echo "$host:$port:$db:$login:$password" >> "$PASSFILE"
 }
 
-# Claude Code reads .claude/settings.local.json: psql there connects with no flags, and runs without a permission prompt.
-write_claude_settings() {
-  mkdir -p .claude/skills
-  ln -sfn ../../skill .claude/skills/agent-pg
-  python3 - "$ROOT" "$AGENT_PG_DB" <<'PY'
-import json, os, sys
-root, service = sys.argv[1:]
-path = ".claude/settings.local.json"
-s = json.load(open(path)) if os.path.exists(path) else {}
-s.setdefault("env", {}).update({
-    "PGSERVICEFILE": f"{root}/.pg_service.conf",
-    "PGPASSFILE": f"{root}/.pgpass",
-    "PGSERVICE": service,
-    "PGAPPNAME": "claude",
-})
-allow = s.setdefault("permissions", {}).setdefault("allow", [])
-if "Bash(psql:*)" not in allow: allow.append("Bash(psql:*)")
-json.dump(s, open(path, "w"), indent=2)
-open(path, "a").write("\n")
+remove_service() { # login
+  if [[ -f "$SERVICES" ]]; then
+    python3 - "$SERVICES" "$1" <<'PY'
+import re, sys
+path, name = sys.argv[1:]
+text = open(path).read()
+text = re.sub(r"(?ms)^\[%s\]\n.*?(?=^\[|\Z)" % re.escape(name), "", text)
+open(path, "w").write(text)
 PY
+  fi
+  if [[ -f "$PASSFILE" ]]; then
+    grep -v "^[^:]*:[^:]*:[^:]*:$1:" "$PASSFILE" > "$PASSFILE.tmp" || true
+    mv "$PASSFILE.tmp" "$PASSFILE" && chmod 600 "$PASSFILE"
+  fi
+  if [[ -f "$LINKS" ]]; then
+    awk -F'\t' -v l="$1" '$2 != l' "$LINKS" > "$LINKS.tmp" || true
+    mv "$LINKS.tmp" "$LINKS"
+  fi
 }
+
+# The login that the current folder uses: $PGSERVICE, or the one agent-pg init wrote for this folder.
+login_here() {
+  local l=""
+  if [[ -n "${PGSERVICE:-}" ]]; then echo "$PGSERVICE"; return; fi
+  if [[ -f .claude/settings.local.json ]]; then
+    l="$(python3 -c 'import json; print(json.load(open(".claude/settings.local.json")).get("env", {}).get("PGSERVICE", ""))')"
+  fi
+  [[ -n "$l" ]] || die "this folder has no database: run agent-pg init, or set PGSERVICE"
+  echo "$l"
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Embedded files.
+
+compose_yaml() {
+  cat <<'YAML'
+# Written by agent-pg up; edits are replaced on the next up. Change settings in agent-pg itself.
+# One small PostgreSQL 18 server, tuned for many short statements from many sessions within about 1 GB of memory.
+services:
+  postgres:
+    image: ${AGENT_PG_IMAGE}
+    environment:
+      POSTGRES_PASSWORD: ${AGENT_PG_ADMIN_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    ports:
+      - "127.0.0.1:${AGENT_PG_PORT}:5432"
+    volumes:
+      - data:/var/lib/postgresql
+    # Parallel queries take their shared memory from /dev/shm, which is 64 MB in a container by default.
+    shm_size: 256mb
+    stop_grace_period: 30s
+    command:
+      - postgres
+      # Memory: a quarter of a 1 GB budget for the buffer cache; small per-sort memory because many sessions run at once.
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      # Each agent session is a connection. Past a few hundred, put a pooler such as PgBouncer in front.
+      - -c
+      - max_connections=200
+      # JIT compilation slows the short queries agents send; SSD storage makes random reads cheap.
+      - -c
+      - jit=off
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      # A commit returns before its WAL reaches disk: a crash can lose the last fraction of a second of commits, but
+      # never corrupts the database.
+      - -c
+      - synchronous_commit=off
+      - -c
+      - wal_compression=lz4
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - max_wal_size=2GB
+      # pg_stat_statements keeps every distinct statement with its call count and timings.
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=10000
+      - -c
+      - pg_stat_statements.track=all
+      # Audit: DDL and data-changing statements, with the session's login and application name, to a JSON log.
+      - -c
+      - logging_collector=on
+      - -c
+      - log_destination=jsonlog
+      - -c
+      - log_directory=log
+      - -c
+      - log_filename=postgresql-%Y-%m-%d.log
+      - -c
+      - log_rotation_size=100MB
+      - -c
+      - log_statement=mod
+      - -c
+      - log_min_duration_statement=1000
+    healthcheck:
+      # Over TCP, because on first start the image runs a temporary server that listens only on the socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+volumes:
+  data:
+YAML
+}
+
+# Creates a database and the role that owns it, as the administrator. Safe to run again. Variables: db, owner.
+create_sql() {
+  cat <<'SQL'
+SELECT format('CREATE ROLE %I NOLOGIN', :'owner')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'owner') \gexec
+-- An administrator that is not a superuser, as on most managed services, must be able to act as the role to make it the
+-- database's owner, which PostgreSQL 16 and later do not grant to the role's creator by default.
+SELECT format('GRANT %I TO CURRENT_USER WITH SET TRUE, INHERIT FALSE', :'owner')
+WHERE NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
+SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'owner')
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db') \gexec
+-- Privileges on the database are its owner's to change, so an administrator that is not a superuser acts as the owner.
+SELECT format('SET ROLE %I', :'owner') WHERE NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
+REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
+-- That administrator still needs to connect, to install extensions and take snapshots.
+SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db', session_user) WHERE current_user <> session_user \gexec
+RESET ROLE;
+\connect :"db"
+-- Neither extension is trusted, so the administrator installs them; a managed server may refuse, and setup goes on.
+DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+  EXCEPTION WHEN others THEN RAISE WARNING 'agent-pg: could not install pg_stat_statements: %', SQLERRM; END $$;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN CREATE EXTENSION IF NOT EXISTS vector; END IF;
+  EXCEPTION WHEN others THEN RAISE WARNING 'agent-pg: could not install vector: %', SQLERRM; END $$;
+SQL
+}
+
+# Creates or updates one agent's login to a database. Variables: login, owner, db, password (a SCRAM verifier).
+# In that database the login switches to the owner role at sign-on, so every login of the database can change every
+# object in it, and what it creates belongs to the owner. session_user, pg_stat_activity and the log still name the login.
+login_sql() {
+  cat <<'SQL'
+SELECT format('CREATE ROLE %I LOGIN', :'login')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'login') \gexec
+ALTER ROLE :"login" PASSWORD :'password';
+GRANT :"owner" TO :"login";
+ALTER ROLE :"login" IN DATABASE :"db" SET role = :'owner';
+ALTER ROLE :"login" SET statement_timeout = '2min';
+ALTER ROLE :"login" SET idle_in_transaction_session_timeout = '5min';
+SELECT format('SET ROLE %I', :'owner') WHERE NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
+GRANT CONNECT ON DATABASE :"db" TO :"login";
+RESET ROLE;
+SQL
+}
+
+skill_md() {
+  cat <<'MD'
+---
+name: agent-pg
+description: You have a PostgreSQL database of your own, reached with psql. Use it whenever keeping, organizing, sharing or querying information would help your work, such as notes, state, findings, plans, task lists or data you collect, across sessions and with other agents.
+---
+
+# Your database
+
+`psql` in this environment connects to a PostgreSQL database that belongs to you. It holds only what you, and any other agents that share it, have put there. You own the database and its `public` schema, so you can create, change and drop tables, views, functions, schemas, indexes and triggers, and install trusted extensions such as `pg_trgm`, `ltree` and `pgcrypto`. How you organize it is up to you; nobody else depends on its layout.
+
+The connection needs no flags or password, because `PGSERVICE` and the files it names are already set. `\conninfo` shows where you are connected.
+
+Some facts that are useful to know:
+
+- **What is already there.** Earlier sessions may have left tables behind. `\dt+`, `\dv`, `\df`, `\dn` and `\d+ <name>` show them, along with any comments written with `COMMENT ON`. `\dx` lists the installed extensions.
+- **What has run before.** The `pg_stat_statements` view, when installed, lists every distinct statement that sessions of this database have run, with its call count, rows and timings.
+- **Who else is here.** Other agents may share the database at the same time. `pg_stat_activity` shows the current sessions, and `session_user` and `application_name` say which agent each one is. Your own name is in `PGAPPNAME`.
+- **Limits.** `\drds` shows the limits on your login. A statement that runs longer than `statement_timeout` is cancelled, and a session that stays idle inside an open transaction longer than `idle_in_transaction_session_timeout` is ended.
+- **Changes are logged.** The server records every statement that changes tables or data, with the session that sent it, for the person who runs it.
+
+If the database cannot be reached, or something here does not match what you find, tell the person running you rather than working around it.
+MD
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Server.
+
+compose() {
+  local engine="${AGENT_PG_ENGINE:-}"
+  if [[ -z "$engine" ]]; then
+    if command -v docker >/dev/null; then engine=docker
+    elif command -v podman >/dev/null; then engine=podman
+    else die "neither docker nor podman is installed; or use a PostgreSQL server you have with agent-pg up --url"; fi
+  fi
+  PODMAN_COMPOSE_WARNING_LOGS=false "$engine" compose -p "$PROJECT" -f "$COMPOSE_FILE" --env-file "$CONFIG" "$@"
+}
+
+# Snapshots read every table and recreate the database with its settings, which takes a superuser.
+need_superuser() {
+  [[ "$(psql -X -At "$(admin_url)" -c 'select rolsuper from pg_roles where rolname = current_user')" == t ]] ||
+    die "$1 needs a superuser administrator; on a managed server, use the provider's backups or branches instead"
+}
+
+server_ready() { psql -X -q "$(admin_url)" -c 'select 1' >/dev/null 2>&1; }
 
 cmd_up() {
-  need_psql
-  command -v python3 >/dev/null || die "python3 is needed to write the connection files"
-  if [[ ! -f .env ]]; then
-    {
-      echo "# Written by ./agent-pg up. Keep it out of git."
-      remote || echo "AGENT_PG_ADMIN_PASSWORD=$(openssl rand -hex 16)"
-      echo "AGENT_PG_PASSWORD=$(openssl rand -hex 16)"
-      echo "AGENT_PG_PORT=${AGENT_PG_PORT:-54340}"
-      # The image is fixed for the life of the data: Alpine and Debian images sort text differently, which breaks indexes.
-      if [[ -n "${AGENT_PG_IMAGE:-}" ]]; then echo "AGENT_PG_IMAGE=$AGENT_PG_IMAGE"; fi
-      if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then echo "COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME"; fi
-      if [[ -n "${AGENT_PG_ADMIN_URL:-}" ]]; then echo "AGENT_PG_ADMIN_URL=$AGENT_PG_ADMIN_URL"; fi
-    } > .env
-    chmod 600 .env
-    say "wrote .env with new passwords"
+  local url="" port="" image=""
+  while (($#)); do
+    case "$1" in
+      --url) url="${2:?--url needs a value}"; shift 2 ;;
+      --port) port="${2:?--port needs a value}"; shift 2 ;;
+      --image) image="${2:?--image needs a value}"; shift 2 ;;
+      *) die "up: unknown option $1" ;;
+    esac
+  done
+  need psql; need python3; need openssl
+  mkdir -p "$HOME_DIR" && chmod 700 "$HOME_DIR"
+  if [[ ! -f "$CONFIG" ]]; then
+    set_config AGENT_PG_PORT "${port:-${AGENT_PG_PORT:-54340}}"
+    # The image is fixed for the life of the data: Alpine and Debian images sort text differently, which breaks indexes.
+    set_config AGENT_PG_IMAGE "${image:-${AGENT_PG_IMAGE:-docker.io/library/postgres:18-alpine}}"
+    if [[ -n "$url" ]]; then set_config AGENT_PG_ADMIN_URL "$url"
+    else set_config AGENT_PG_ADMIN_PASSWORD "$(openssl rand -hex 16)"; fi
+    say "wrote $CONFIG"
+  elif [[ -n "$url$port$image" ]]; then
+    die "the server is already configured in $CONFIG: --url, --port and --image apply only to the first up"
   fi
-  load_env
+  load_config
   if remote; then
-    say "using the PostgreSQL server in AGENT_PG_ADMIN_URL; no container is started"
-  else
-    say "starting the container"
-    compose up -d --wait >/dev/null
+    server_ready || die "cannot connect to the server in AGENT_PG_ADMIN_URL as the administrator"
+    say "using the PostgreSQL server at $(python3 -c 'import sys, urllib.parse as u; print(u.urlparse(sys.argv[1]).hostname)' "$AGENT_PG_ADMIN_URL")"
+    return
   fi
-  psql -X -q "$(admin_url)" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$(scram "$AGENT_PG_PASSWORD")" -f sql/bootstrap.sql >/dev/null
-  write_service "$AGENT_PG_DB" "$AGENT_PG_ROLE" "$AGENT_PG_PASSWORD"
-  write_claude_settings
-  say "ready. psql in this folder connects as ${AGENT_PG_ROLE} to database ${AGENT_PG_DB}:"
-  cmd_psql -X -c "select current_user, current_database(), current_setting('server_version') as version"
+  compose_yaml > "$COMPOSE_FILE"
+  compose up -d --wait --quiet-pull >/dev/null 2>&1 || compose up -d --wait
+  say "server running on 127.0.0.1:${AGENT_PG_PORT} (PostgreSQL $(psql -X -At "$(admin_url)" -c 'show server_version'))"
+}
+
+ensure_up() {
+  load_config
+  if [[ -f "$CONFIG" ]] && server_ready; then return; fi
+  remote && die "cannot connect to the server in AGENT_PG_ADMIN_URL as the administrator"
+  cmd_up
+  load_config
 }
 
 cmd_down() {
-  load_env
-  remote && die "AGENT_PG_ADMIN_URL is set: there is no local container to stop"
+  load_config; remote && die "this server is not a container of agent-pg's"
   compose down
-  say "stopped. The data is kept; ./agent-pg up starts it again."
+  say "stopped; the data is kept, and agent-pg up starts it again"
 }
 
 cmd_destroy() {
-  load_env
-  remote && die "AGENT_PG_ADMIN_URL is set: drop the database on that server yourself"
-  read -r -p "Delete the container and every table in it for good? Type yes: " answer
-  [[ "$answer" == yes ]] || die "nothing deleted"
+  load_config; remote && die "this server is not a container of agent-pg's: drop databases with agent-pg drop"
+  read -r -p "Delete the server, every database in it and its connection files for good? Type yes: " a
+  [[ "$a" == yes ]] || die "nothing deleted"
   compose down --volumes
-  rm -f .pg_service.conf .pgpass
-  say "deleted. ./agent-pg up starts a new, empty database."
+  rm -f "$SERVICES" "$PASSFILE" "$LINKS" "$CONFIG" "$COMPOSE_FILE"
+  say "deleted; folders that agent-pg init set up need agent-pg init again"
 }
 
-# psql as the agent, the way Claude Code runs it in this folder.
-cmd_psql() {
-  load_env
-  PGSERVICEFILE="$ROOT/.pg_service.conf" PGPASSFILE="$ROOT/.pgpass" PGSERVICE="$AGENT_PG_DB" PGAPPNAME="${PGAPPNAME:-agent-pg}" psql "$@"
-}
-
-cmd_admin() {
-  load_env
-  need_psql
-  psql "$(admin_url "$AGENT_PG_DB")" "$@"
-}
-
-cmd_add_agent() {
-  local name="${1:-}"
-  [[ "$name" =~ ^[a-z_][a-z0-9_]*$ ]] || die "usage: ./agent-pg add-agent <name>, a lower-case name such as researcher_2"
-  load_env
-  need_psql
-  local password
-  password="$(openssl rand -hex 16)"
-  psql -X -q "$(admin_url)" -v name="$name" -v role="$AGENT_PG_ROLE" -v db="$AGENT_PG_DB" -v password="$(scram "$password")" -f sql/add-agent.sql >/dev/null
-  write_service "$name" "$name" "$password"
-  say "added ${name}. In that agent's environment, set:"
-  echo "  PGSERVICEFILE=$ROOT/.pg_service.conf PGPASSFILE=$ROOT/.pgpass PGSERVICE=$name PGAPPNAME=$name"
-}
-
-cmd_snapshot() {
-  load_env
-  need_psql
-  mkdir -p snapshots
-  local file="snapshots/${AGENT_PG_DB}-$(date +%Y%m%d-%H%M%S).dump"
-  pg_dump -Fc -d "$(admin_url "$AGENT_PG_DB")" -f "$file"
-  say "saved $file ($(du -h "$file" | cut -f1))"
-}
-
-cmd_restore() {
-  local file="${1:-}"
-  [[ -f "$file" ]] || die "usage: ./agent-pg restore <snapshots/file.dump>"
-  load_env
-  need_psql
-  read -r -p "Replace everything in database ${AGENT_PG_DB} with ${file}? Type yes: " answer
-  [[ "$answer" == yes ]] || die "nothing restored"
-  # Drop the database and create it again from the snapshot, so that objects made after the snapshot go too.
-  # The snapshot carries the database's owner, grants and extensions.
-  echo 'DROP DATABASE IF EXISTS :"db" WITH (FORCE)' | psql -X -q -v ON_ERROR_STOP=1 "$(admin_url)" -v db="$AGENT_PG_DB" >/dev/null
-  pg_restore --create --exit-on-error -d "$(admin_url)" "$file"
-  say "restored ${file}"
-}
-
-# The JSON audit log of DDL and data changes, from the container's data volume.
 cmd_logs() {
-  load_env
-  remote && die "AGENT_PG_ADMIN_URL is set: the server's logs are in your provider's console"
-  compose exec postgres sh -c 'tail -n "${1:-50}" -F "$(ls -t "$PGDATA"/log/*.json | head -1)"' sh "${1:-50}"
+  load_config; remote && die "the server's logs are in your provider's console"
+  compose exec postgres sh -c 'tail -n "$1" -F "$(ls -t "$PGDATA"/log/*.json | head -1)"' sh "${1:-50}"
 }
 
 cmd_status() {
-  load_env
-  remote || compose ps
-  cmd_psql -X -c "select coalesce(application_name, '') as app, usename as login, state, count(*) from pg_stat_activity where datname = current_database() group by 1, 2, 3 order by 4 desc"
+  load_config
+  [[ -f "$CONFIG" ]] || { say "no server yet: run agent-pg up or agent-pg init"; return; }
+  if remote; then say "server: $(python3 -c 'import sys, urllib.parse as u; print(u.urlparse(sys.argv[1]).hostname)' "$AGENT_PG_ADMIN_URL") (not a container)"
+  else compose ps; fi
+  server_ready || { say "the server does not answer"; return 1; }
+  psql -X "$(admin_url)" -c "select datname as database, coalesce(nullif(application_name, ''), '-') as app, usename as login, state, count(*)
+    from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() group by 1, 2, 3, 4 order by 1, 5 desc"
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Databases and logins.
+
+create_db() { # db
+  ident "$1" "a database name"
+  create_sql | admin_psql "$(admin_url)" -v db="$1" -v owner="$1_owner" >/dev/null
+  [[ "$(psql -X -At "$(admin_url)" -v db="$1" <<< "select count(*) from pg_database where datname = :'db'")" == 1 ]] || die "could not create database $1"
+}
+
+cmd_create() {
+  [[ $# -eq 1 ]] || die "usage: agent-pg create <database>"
+  ensure_up
+  create_db "$1"
+  say "database $1 is ready; connect a folder to it with agent-pg init <folder> --db $1"
+}
+
+cmd_init() {
+  local dir="" db="" login=""
+  while (($#)); do
+    case "$1" in
+      --db) db="${2:?--db needs a value}"; shift 2 ;;
+      --login) login="${2:?--login needs a value}"; shift 2 ;;
+      -*) die "init: unknown option $1" ;;
+      *) [[ -z "$dir" ]] || die "init takes one folder"; dir="$1"; shift ;;
+    esac
+  done
+  dir="$(cd "${dir:-.}" 2>/dev/null && pwd)" || die "no such folder: ${dir:-.}"
+  : "${db:=$(name_of_dir "$dir")}" "${login:=$(name_of_dir "$dir")}"
+  ident "$db" "a database name"; ident "$login" "a login name"
+  [[ "$login" == *_owner ]] && die "a login name cannot end in _owner"
+  ensure_up
+  create_db "$db"
+  local password
+  password="$(openssl rand -hex 16)"
+  login_sql | admin_psql "$(admin_url)" -v login="$login" -v owner="${db}_owner" -v db="$db" -v password="$(scram "$password")" >/dev/null
+  write_service "$login" "$db" "$password"
+  printf '%s\t%s\t%s\n' "$dir" "$login" "$db" >> "$LINKS"
+
+  # The folder gets no credentials: Claude Code's local settings point psql at the files in $HOME_DIR.
+  mkdir -p "$dir/.claude/skills/agent-pg"
+  skill_md > "$dir/.claude/skills/agent-pg/SKILL.md"
+  python3 - "$dir/.claude/settings.local.json" "$SERVICES" "$PASSFILE" "$login" <<'PY'
+import json, os, sys
+path, services, passfile, login = sys.argv[1:]
+s = json.load(open(path)) if os.path.exists(path) else {}
+s.setdefault("env", {}).update({"PGSERVICEFILE": services, "PGPASSFILE": passfile, "PGSERVICE": login, "PGAPPNAME": login})
+allow = s.setdefault("permissions", {}).setdefault("allow", [])
+if "Bash(psql:*)" not in allow:
+    allow.append("Bash(psql:*)")
+with open(path, "w") as f:
+    json.dump(s, f, indent=2)
+    f.write("\n")
+PY
+  say "$dir now uses database $db as login $login"
+  (cd "$dir" && PGSERVICE="$login" cmd_psql -X -c "select session_user as login, current_user as acts_as, current_database() as database")
+}
+
+cmd_list() {
+  ensure_up
+  psql -X "$(admin_url)" -c "select d.datname as database,
+      coalesce((select string_agg(m.rolname, ', ' order by m.rolname) from pg_auth_members am join pg_roles m on m.oid = am.member
+                where am.roleid = d.datdba and m.rolcanlogin and am.inherit_option), '') as logins,
+      case when has_database_privilege(d.datname, 'CONNECT') then pg_size_pretty(pg_database_size(d.datname)) end as size
+    from pg_database d join pg_roles o on o.oid = d.datdba where o.rolname = d.datname || '_owner' order by 1"
+  if [[ -s "$LINKS" ]]; then
+    echo "Folders:"
+    sort -u "$LINKS" | awk -F'\t' '{ printf "  %s -> %s (login %s)\n", $1, $3, $2 }'
+  fi
+}
+
+cmd_drop() {
+  [[ $# -eq 1 ]] || die "usage: agent-pg drop <database>"
+  ident "$1" "a database name"
+  ensure_up
+  read -r -p "Drop database $1 and every table in it for good? Type yes: " a
+  [[ "$a" == yes ]] || die "nothing dropped"
+  # The logins that belong to no other database go with it.
+  local logins
+  logins="$(psql -X -At "$(admin_url)" -v owner="$1_owner" <<'SQL'
+select m.rolname from pg_auth_members am join pg_roles m on m.oid = am.member join pg_roles o on o.oid = am.roleid
+where o.rolname = :'owner' and m.rolcanlogin and am.inherit_option and m.rolname <> current_user
+  and not exists (select 1 from pg_auth_members a2 join pg_roles o2 on o2.oid = a2.roleid
+                  where a2.member = m.oid and a2.inherit_option and o2.rolname <> :'owner' and o2.rolname like '%\_owner')
+SQL
+)"
+  admin_psql "$(admin_url)" -v db="$1" -v owner="$1_owner" <<'SQL'
+-- Only the owner, or a superuser, may drop the database. A superuser stays one, so that FORCE can end other logins' sessions.
+SELECT format('SET ROLE %I', :'owner') WHERE NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
+DROP DATABASE IF EXISTS :"db" WITH (FORCE);
+RESET ROLE;
+DROP ROLE IF EXISTS :"owner";
+SQL
+  local l
+  for l in $logins; do
+    admin_psql "$(admin_url)" -v l="$l" <<< 'DROP ROLE IF EXISTS :"l";'
+    remove_service "$l"
+  done
+  say "dropped database $1${logins:+ and its logins: $(echo $logins)}"
+}
+
+# psql as the login of the current folder, or of $PGSERVICE.
+cmd_psql() {
+  load_config; need psql
+  local login; login="$(login_here)"
+  PGSERVICEFILE="$SERVICES" PGPASSFILE="$PASSFILE" PGSERVICE="$login" PGAPPNAME="${PGAPPNAME:-$login}" psql "$@"
+}
+
+cmd_admin() {
+  load_config; need psql
+  local db=""
+  if [[ $# -gt 0 && "$1" != -* ]]; then db="$1"; shift; fi
+  psql "$(admin_url "$db")" "$@"
+}
+
+cmd_snapshot() {
+  [[ $# -eq 1 ]] || die "usage: agent-pg snapshot <database>"
+  ident "$1" "a database name"
+  load_config; need psql; need_superuser snapshot
+  mkdir -p "$HOME_DIR/snapshots"
+  local file
+  file="$HOME_DIR/snapshots/$1-$(date +%Y%m%d-%H%M%S).dump"
+  pg_dump -Fc -d "$(admin_url "$1")" -f "$file"
+  echo "$file"
+}
+
+cmd_restore() {
+  [[ $# -eq 2 && -f "$2" ]] || die "usage: agent-pg restore <database> <snapshot file>"
+  ident "$1" "a database name"
+  load_config; need psql; need_superuser restore
+  read -r -p "Replace database $1 with $2? Type yes: " a
+  [[ "$a" == yes ]] || die "nothing restored"
+  # Drop the database and create it again from the snapshot, so that objects made after the snapshot go too. The
+  # snapshot carries the database's owner, grants, login settings and extensions.
+  admin_psql "$(admin_url)" -v db="$1" <<< 'DROP DATABASE IF EXISTS :"db" WITH (FORCE);'
+  pg_restore --create --exit-on-error -d "$(admin_url)" "$2"
+  say "restored $1 from $2"
+}
+
+cmd_install() {
+  local bin="$HOME/.local/bin"
+  while (($#)); do
+    case "$1" in
+      --bin-dir) bin="${2:?--bin-dir needs a value}"; shift 2 ;;
+      *) die "install: unknown option $1" ;;
+    esac
+  done
+  local self; self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  mkdir -p "$bin"
+  [[ "$self" -ef "$bin/agent-pg" ]] || cp "$self" "$bin/agent-pg"
+  chmod 755 "$bin/agent-pg"
+  say "installed $bin/agent-pg"
+  case ":$PATH:" in *":$bin:"*) ;; *) say "$bin is not on your PATH; add it, for example: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.zshrc" ;; esac
+}
+
+cmd_config() {
+  load_config
+  cat <<EOF
+agent-pg $VERSION
+folder       $HOME_DIR  (set AGENT_PG_HOME to use another)
+config       $CONFIG
+services     $SERVICES
+passwords    $PASSFILE
+snapshots    $HOME_DIR/snapshots
+server       $(if remote; then echo "an existing server, from AGENT_PG_ADMIN_URL"; else echo "a container on 127.0.0.1:$AGENT_PG_PORT, image $AGENT_PG_IMAGE"; fi)
+EOF
 }
 
 usage() {
-  cat <<'EOF'
-usage: ./agent-pg <command>
+  cat <<EOF
+agent-pg $VERSION: give an AI agent a PostgreSQL database of its own
 
-  up                  Start PostgreSQL, create the agent's role and database, and connect psql in this folder to it
-  down                Stop the container and keep the data
-  destroy             Delete the container and its data
-  psql [args]         Run psql as the agent
-  admin [args]        Run psql as the administrator
-  add-agent <name>    Give one more agent its own login to the same database
-  snapshot            Save the database to snapshots/
-  restore <file>      Replace the database with a snapshot
-  logs [lines]        Follow the audit log of DDL and data changes
-  status              Show the container and who is connected
+Set up a folder (starts the server the first time):
+  agent-pg init [folder] [--db NAME] [--login NAME]
+      Creates the folder's database (named after the folder unless --db names one) and a login for it, and writes
+      .claude/settings.local.json and the agent-pg skill, so psql in the folder reaches the database. Give several
+      folders the same --db to let their agents share one database.
 
-Set AGENT_PG_ADMIN_URL to an administrator's URL to use a PostgreSQL server you already have, such as a managed one,
-instead of the container.
+Databases:
+  agent-pg list                        Databases, their logins and sizes, and the folders set up
+  agent-pg create <db>                 Create a database without setting up a folder
+  agent-pg drop <db>                   Drop a database and the logins only it used
+  agent-pg snapshot <db>               Save a database to the snapshots folder
+  agent-pg restore <db> <file>         Replace a database with a snapshot
+  agent-pg psql [args]                 psql as the current folder's login
+  agent-pg admin [db] [args]           psql as the administrator
+
+Server:
+  agent-pg up [--port N] [--image IMAGE] [--url ADMIN_URL]
+      Start the server. The options apply to the first up only: --url uses a PostgreSQL server you already have,
+      such as a managed one, instead of a container.
+  agent-pg down | destroy | status | logs [lines]
+
+Other:
+  agent-pg install [--bin-dir DIR]     Copy this script to ~/.local/bin, or DIR
+  agent-pg skill                       Print the skill, to install it for another agent
+  agent-pg config                      Show where agent-pg keeps its files
+
+Files live in $HOME_DIR.
 EOF
 }
 
 case "${1:-help}" in
-  up) cmd_up ;;
-  down) cmd_down ;;
-  destroy) cmd_destroy ;;
+  init) shift; cmd_init "$@" ;;
+  list|ls) cmd_list ;;
+  create) shift; cmd_create "$@" ;;
+  drop) shift; cmd_drop "$@" ;;
+  snapshot) shift; cmd_snapshot "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
   psql) shift; cmd_psql "$@" ;;
   admin) shift; cmd_admin "$@" ;;
-  add-agent) shift; cmd_add_agent "$@" ;;
-  snapshot) cmd_snapshot ;;
-  restore) shift; cmd_restore "$@" ;;
-  logs) shift; cmd_logs "$@" ;;
+  up) shift; cmd_up "$@" ;;
+  down) cmd_down ;;
+  destroy) cmd_destroy ;;
   status) cmd_status ;;
+  logs) shift; cmd_logs "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  skill) skill_md ;;
+  config) cmd_config ;;
+  version|--version) echo "agent-pg $VERSION" ;;
   help|-h|--help) usage ;;
-  *) usage; exit 2 ;;
+  *) usage >&2; exit 2 ;;
 esac

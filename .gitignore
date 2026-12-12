@@ -1,8 +1,0 @@
-# Written by ./agent-pg up: passwords and connection files
-.env
-.pgpass
-.pgpass.tmp
-.pg_service.conf
-.claude/settings.local.json
-.claude/skills/
-snapshots/
