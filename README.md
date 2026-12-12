@@ -205,15 +205,28 @@ agent-db: restored notes from ~/.config/agent-db/snapshots/notes-20261212-113327
 
 ## How it works
 
-agent-db started as an experiment with a simple hypothesis: agents already know SQL well, so rather than design a memory system for them, we could give each one a real database, tell it the database is its own, and see what it builds. The early results are mixed in an instructive way. When a session is told about its databases and asked to use them, it does: in testing, one Sonnet session read the instructions and stored a fact in its user database, and another created a task table in a SQLite project database, both without help. Left to choose for itself, though, an agent may not reach for the database at all. Asked to "keep track of" a reading list, Claude Code saved the books to its built-in memory file instead, so how reliably agents choose the database on their own is still an open question. agent-db's job is to make the setup cheap and then stay out of the agent's way.
+agent-db tests a simple idea: agents already know SQL, so instead of designing a memory system for them, give each one a real database it owns and see what it builds.
 
-The most important design choice is ownership. An agent does not get a guest account with a list of tables it may touch. Each PostgreSQL database is owned by its own role, such as `api_owner`, and your login switches to that role whenever it connects, so the agent can create schemas, add triggers, install trusted extensions, or drop everything and start over. Whatever it builds belongs to the database rather than to the agent that happened to create it, which means the next agent on the project inherits all of it. The login is still not a superuser, so the agent's reach stops at its own databases and never extends to the server. A SQLite database gets the same treatment in a simpler form: it is a single file in `~/.local/share/agent-db/`, and the agent can do anything SQLite allows with it.
+The early evidence is mixed. Told about its databases, an agent uses them: in testing, one Sonnet session stored a fact in its user database and another built a task table in a SQLite project database. Left to choose, though, an agent may not reach for the database at all. Asked to "keep track of" a reading list, Claude Code wrote it to its built-in memory file instead.
 
-The second choice is scope, borrowed from the way people already sort what they know. Some things are worth remembering everywhere, such as how you like commit messages written, and those belong in the user database. Other things only make sense inside one project, such as which task is half done, and those belong in the project's database. agent-db keeps a small registry that maps project folders to databases, and `agent-db sql` checks the folder it runs in, or the nearest folder above it, against that registry, so the agent never has to remember a connection string. Outside any project it falls back to the user database, and setting `AGENT_DB=<name>` overrides the lookup when you want to be explicit.
+### Agents own their databases
 
-Sharing follows from the same design. Projects that name the same database share it, and every agent working in a project shares that project's database automatically, so the database becomes the place where agents coordinate: they claim tasks, leave notes and read each other's results through tables rather than messages. The two engines handle a crowd differently. PostgreSQL locks individual rows, so many agents can write at the same moment. SQLite uses write-ahead logging, so readers never wait, but writers take turns, and `agent-db sql` makes each `sqlite3` wait up to five seconds for its turn instead of failing.
+An agent doesn't get a guest account with a list of permitted tables. It can create schemas, add triggers, install extensions, or drop everything and start over. Whatever it builds belongs to the database rather than to one agent, so the next agent on the project inherits it. Its reach still stops at its own databases, because the login is not a superuser.
 
-The diagram below shows how ownership works on the PostgreSQL side. Your one login acts as a different owner role in each database, and only the administrator creates those roles:
+### Two scopes, like human memory
+
+- **The user database** holds what is worth knowing everywhere, such as how you like commit messages written.
+- **A project database** holds what only matters to one project, such as which task is half done.
+
+`agent-db sql` finds the right database from the folder it runs in, so the agent never handles a connection string. Setting `AGENT_DB=<name>` overrides the lookup.
+
+### Sharing is coordination
+
+Every agent in a project shares its database, and projects that name the same database share it too. Agents coordinate through tables: they claim tasks, leave notes and read each other's results. PostgreSQL locks individual rows, so many agents can write at once. SQLite lets writers take turns, and `agent-db sql` makes each one wait up to five seconds for its turn instead of failing.
+
+### Under the hood
+
+On PostgreSQL, your one login acts as a different owner role in each database, and only the administrator creates those roles:
 
 ```mermaid
 flowchart TB
