@@ -1,6 +1,6 @@
 # agent-db
 
-agent-db gives AI agents databases of their own. Each database is either PostgreSQL or SQLite, and agent-db gives you two kinds:
+agent-db gives AI agents databases a database of their own (PostgreSQL or SQLite). There are two types of databases:
 
 - **The user database** is reachable from every project. It works like user memory: an agent keeps there what is worth having anywhere, such as preferences and lessons learned.
 - **A project database** belongs to one project folder. Every agent that works on the project shares it, and several projects can share one.
@@ -50,9 +50,7 @@ cd agent-db
 npm install -g .
 ```
 
-agent-db has no npm dependencies, so `npm install -g .` only links the `agent-db` command to your clone.
-
-Your agent also needs to know that it has these databases. The repository includes a skill, `skills/agent-db/SKILL.md`, that tells it so. The [skills CLI](https://github.com/vercel-labs/skills) installs it into Claude Code, Codex, Cursor and many other agents. With `-g`, the skill is installed for your user account, so every project gets it:
+Your agent also needs to know that it has these databases. The repository includes a skill, `skills/agent-db/SKILL.md`, that tells it so.
 
 ```bash
 npx skills add normalform-dev/agent-db --skill agent-db -g
